@@ -303,6 +303,7 @@ ntfy/.env
 !afterimage/scripts/afterimage.triage.sh
 !afterimage/scripts/afterimage.sweep.sh
 !afterimage/scripts/render_ics.py
+!afterimage/scripts/clash_check.py
 !afterimage/systemd/
 !afterimage/systemd/afterimage.triage.path
 !afterimage/systemd/afterimage.triage.service
@@ -313,6 +314,8 @@ ntfy/.env
 !afterimage/tests/
 !afterimage/tests/run.sh
 !afterimage/tests/correction.test.ts
+!afterimage/tests/replace.test.ts
+!afterimage/tests/test_clash.py
 
 # Explicit includes inside the shared AI layer. Same per-file discipline as capture
 # above — no `**` globs, so a stray key or scratch file landing in ai/ stays untracked

@@ -58,14 +58,14 @@ for fn in log die _load_env hdr_safe notify retract paused_sync archive_record c
           api_class api_post ai_build_request ai_extract \
           clean_proposal validate_proposal md_escape triage_route write_context add_usage \
           fork_record fan_out_records memory_remember memory_link memory_render \
-          is_heic heic_to_jpeg; do
+          is_heic heic_to_jpeg clash_verdict clash_asks clash_actions dup_actions clash_facts; do
     declare -F "$fn" >/dev/null && ok "$fn defined" || bad "$fn defined" "a function" "missing"
 done
 
 # And that the scripts only call helpers that exist.
 for src in "${SCRIPT_DIR}/afterimage.triage.sh" "${SCRIPT_DIR}/afterimage.sweep.sh"; do
     missing=""
-    for fn in $(grep -ohE '\b(log|die|notify|retract|paused_sync|archive_record|capture_base_url|image_mime|image_ext|button_label|safe_label|capture_actions|record_actions|diff_axis|event_is_past|parked_ids|parked_reason|ai_reason|api_post|ai_build_request|ai_extract|clean_proposal|validate_proposal|md_escape|triage_route|write_context|add_usage|fork_record|fan_out_records|is_heic|heic_to_jpeg)\b' "$src" | sort -u); do
+    for fn in $(grep -ohE '\b(log|die|notify|retract|paused_sync|archive_record|capture_base_url|image_mime|image_ext|button_label|safe_label|capture_actions|record_actions|diff_axis|event_is_past|parked_ids|parked_reason|ai_reason|api_post|ai_build_request|ai_extract|clean_proposal|validate_proposal|md_escape|triage_route|write_context|add_usage|fork_record|fan_out_records|is_heic|heic_to_jpeg|clash_verdict|clash_asks|clash_actions|dup_actions|clash_facts)\b' "$src" | sort -u); do
         declare -F "$fn" >/dev/null || missing="${missing} ${fn}"
     done
     [[ -z "$missing" ]] && ok "$(basename "$src") calls only defined helpers" \
@@ -1362,6 +1362,108 @@ if docker image inspect catallenya-afterimage:latest >/dev/null 2>&1; then
   [[ $cw_rc -eq 0 ]] || printf '%s\n' "$cw"
 else
   bad "the correction-window cases ran" "docker + catallenya-afterimage image" "not available"
+fi
+
+# ------------------------------------------- already in the calendar (2026-11-26)
+# The physio schedule arrived twice and five sessions went in a second time. The
+# calendar is now asked first (clash_check.py); these cases hold the bash half to the
+# rule the owner set: every event lands in the calendar or sits on the phone with a
+# button, and nothing is skipped silently.
+echo
+echo "already in the calendar — checker (runs the real script against a fake CalDAV)"
+ct="$(python3 -I "${SELF_DIR}/test_clash.py" 2>&1)"; ct_rc=$?
+is "the clash_check.py cases all pass" "$ct_rc" "0"
+[[ $ct_rc -eq 0 ]] || printf '%s\n' "$ct"
+
+echo "already in the calendar — buttons and words"
+B="https://h:1"
+is "clash buttons with Replace" "$(clash_actions "$B" X 1)" \
+   "http, Keep existing, https://h:1/afterimage/X/drop, method=POST, headers.X-Afterimage=1; http, Replace, https://h:1/afterimage/X/replace, method=POST, headers.X-Afterimage=1; http, Keep both, https://h:1/afterimage/X/add, method=POST, headers.X-Afterimage=1"
+hasnt "no Replace when none is offered" "$(clash_actions "$B" X 0)" "Replace"
+has   "keep existing IS discard"   "$(clash_actions "$B" X 0)" "Keep existing, https://h:1/afterimage/X/drop"
+has   "keep both IS add"           "$(clash_actions "$B" X 0)" "Keep both, https://h:1/afterimage/X/add"
+has   "skipped note: add all anyway" "$(dup_actions "$B" G)" "Add all anyway, https://h:1/afterimage/G/addall"
+has   "skipped note: OK"             "$(dup_actions "$B" G)" "OK, https://h:1/afterimage/G/dropall"
+for lbl in "Keep existing" "Replace" "Keep both" "Add all anyway"; do
+    (( ${#lbl} <= BUTTON_LABEL_MAX )) && ok "label '$lbl' fits" || bad "label '$lbl' fits" "<= ${BUTTON_LABEL_MAX}" "${#lbl}"
+done
+
+CR_DIR="$(mktemp -d)"
+printf '{"title":"Lunch","date":"2026-12-05","start_time":"12:00","all_day":false}' > "${CR_DIR}/proposal.json"
+printf '{"verdict":"clash","existing":[{"summary":"Team call","recurring":false,"feed":false}],"replace":{"path":"/carrein/g/a.ics","etag":"x"},"waiting":[]}' > "${CR_DIR}/clash.json"
+clash_asks "$CR_DIR" && ok "a clash asks" || bad "a clash asks" "true" "false"
+has "and its record_actions are the clash buttons, Replace included" "$(record_actions "$B" X "$CR_DIR")" "Replace, https://h:1/afterimage/X/replace"
+is  "and the body names what is there" "$(clash_facts "$CR_DIR")" "You already have Team call at this time"
+# (no alternative on screen, so no day is named: the date is the line above it)
+: > "${CR_DIR}/event.alt.ics"; printf '{}' > "${CR_DIR}/proposal.alt.json"
+clash_asks "$CR_DIR" && bad "with an alternative it does NOT ask (case I)" "false" "true" || ok "with an alternative it does NOT ask (case I)"
+hasnt "and keeps the day buttons" "$(record_actions "$B" X "$CR_DIR")" "Keep existing"
+has   "but still says so in the body" "$(clash_facts "$CR_DIR")" "You already have Team call"
+# 2026-11-26 live test: "at this time" beside two dates read as true for both.
+is    "and names the day the clash is on" "$(clash_facts "$CR_DIR")" "You already have Team call at this time on Sat 5 Dec"
+rm -f "${CR_DIR}/event.alt.ics" "${CR_DIR}/proposal.alt.json"
+printf '{"verdict":"clash","existing":[{"summary":"Team call","recurring":true,"feed":false}],"replace":null,"waiting":[]}' > "${CR_DIR}/clash.json"
+hasnt "a repeating target gets no Replace" "$(record_actions "$B" X "$CR_DIR")" "Replace"
+has   "and the body says why" "$(clash_facts "$CR_DIR")" "It repeats"
+printf '{"verdict":"clash","existing":[{"summary":"A"},{"summary":"B"}],"replace":null,"waiting":[]}' > "${CR_DIR}/clash.json"
+has "two at that time are both named" "$(clash_facts "$CR_DIR")" "2 events at this time: A, B"
+printf '{"verdict":"update","existing":[{"summary":"Physio with Bertrand"}],"replace":{"path":"/carrein/g/a.ics","etag":"x"},"waiting":[]}' > "${CR_DIR}/clash.json"
+has "an update says so" "$(clash_facts "$CR_DIR")" "Looks like an update to Physio with Bertrand"
+printf '{"verdict":"none","existing":[],"replace":null,"waiting":["Physio"]}' > "${CR_DIR}/clash.json"
+clash_asks "$CR_DIR" && bad "waiting alone does not ask" "false" "true" || ok "waiting alone does not ask"
+is "waiting is said, not skipped (case B)" "$(clash_facts "$CR_DIR")" "Already proposed and waiting for your tap"
+printf '{"verdict":"unchecked","existing":[],"replace":null,"waiting":[]}' > "${CR_DIR}/clash.json"
+is "an unreadable calendar is said" "$(clash_facts "$CR_DIR")" "Could not check your calendar for clashes"
+hasnt "and proposes normally" "$(record_actions "$B" X "$CR_DIR")" "Keep existing"
+for f in "$(clash_facts "$CR_DIR")"; do hasnt "facts carry no full stop" "${f: -1}" "."; done
+rm -rf "$CR_DIR"
+
+# The checker must never cost a proposal: a crash reads as unchecked.
+is "a crashed checker reads as unchecked" \
+   "$(SCRIPT_DIR="$(mktemp -d)" clash_verdict '{}' a b 2>/dev/null | jq -r .verdict)" "unchecked"
+
+echo "already in the calendar — memory"
+MEM_T="$(mktemp -d)"
+(
+  PENDING_DIR="${MEM_T}/pending"; ARCHIVE_DIR="${MEM_T}/archive"
+  mkdir -p "${PENDING_DIR}/p1" "${ARCHIVE_DIR}/a1"
+  : > "${PENDING_DIR}/p1/duplicate.json"
+  printf '{"outcome":"duplicate"}' > "${ARCHIVE_DIR}/a1/decision.json"
+  printf '%s|%s\n' "$(_record_outcome p1)" "$(_record_outcome a1)"
+) > "${MEM_T}/out"
+is "a skipped duplicate is 'already', never 'discarded' (pending and archived)" "$(cat "${MEM_T}/out")" "already|already"
+rm -rf "$MEM_T"
+
+echo "already in the calendar — the sweep (RUN)"
+DS="$(mktemp -d)"; mkdir -p "${DS}/incoming" "${DS}/pending" "${DS}/archive"
+for rid in dddddddd-0000-0000-0000-000000000001 dddddddd-0000-0000-0000-000000000002; do
+    r="${DS}/pending/${rid}"; mkdir -p "$r"
+    printf '{"events":[{"title":"Physio"}]}\n' > "${r}/capture.json"
+    printf '{"title":"Physio","date":"2026-12-03","start_time":"15:00","all_day":false}\n' > "${r}/proposal.json"
+    printf '{"group":"x","ids":[]}' > "${r}/duplicate.json"
+done
+touch -d '30 hours ago' "${DS}/pending/dddddddd-0000-0000-0000-000000000001/proposal.json"
+touch -d '400 hours ago' "${DS}/pending/dddddddd-0000-0000-0000-000000000002/proposal.json"
+SW_RC=0; SW_OUT="$(AFTERIMAGE_DATA_DIR="$DS" NTFY_DISABLE=1 bash "${SCRIPT_DIR}/afterimage.sweep.sh" 2>&1)" || SW_RC=$?
+is    "sweep with duplicates exits 0" "$SW_RC" "0"
+hasnt "a duplicate past 24h is NOT nudged" "$SW_OUT" "re-notified dddddddd"
+[[ -f "${DS}/pending/dddddddd-0000-0000-0000-000000000001/renotified" ]] \
+    && bad "no renotified marker on a duplicate" "absent" "present" || ok "no renotified marker on a duplicate"
+is "a duplicate past 7 days is archived as duplicate, not ignored" \
+   "$(jq -r .outcome "${DS}/archive/dddddddd-0000-0000-0000-000000000002/decision.json" 2>/dev/null)" "duplicate"
+rm -rf "$DS"
+
+# The server half (Replace, its undo, Add all anyway, OK) is a BEHAVIOUR, so it is
+# run like the correction window: the real server.ts in the afterimage image.
+echo "already in the calendar — the tap server (runs the real server)"
+if docker image inspect catallenya-afterimage:latest >/dev/null 2>&1; then
+  rt="$(docker run --rm --network none -u 1000:1000 -v "${SELF_DIR}/../src:/app/src:ro" \
+        -v "${SELF_DIR}/replace.test.ts:/app/t.ts:ro" --tmpfs /tmp:uid=1000 \
+        --entrypoint bun catallenya-afterimage:latest run /app/t.ts 2>&1)"; rt_rc=$?
+  is "the replace / add-all cases all pass" "$rt_rc" "0"
+  [[ $rt_rc -eq 0 ]] || printf '%s\n' "$rt"
+else
+  bad "the replace / add-all cases ran" "docker + catallenya-afterimage image" "not available"
 fi
 
 # ------------------------------------------------- the sweep, actually RUN

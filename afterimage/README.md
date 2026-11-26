@@ -23,6 +23,19 @@ writes the approved ones to a private calendar server.
   plans leaves no note, and notes fade after a month.
 - Events that have already passed are detected in code rather than by the model,
   and collapsed into a single note.
+- Before anything is proposed, the calendar itself is checked, in code. An event
+  already there (same start, a word in common, nothing contradicting it) is not
+  proposed again; every such event from one screenshot goes under a single note
+  whose Add all anyway button still adds them. Something different at the same
+  time asks instead: Keep existing, Replace or Keep both. Replace adds the new
+  event before deleting the old one, refuses if the old one was edited since, and is
+  never offered for a repeating or feed event. It has no undo button: the tap
+  withdraws the notification at once. A copy of the deleted event is kept in the
+  record, so it can be put back by hand.
+  If the calendar cannot be read, the event is proposed as before and the
+  notification says so. The Skipped note names what each event matched, and a
+  word like "birthday" or "dinner" never makes a match on its own. Tapping OK, or
+  leaving the note for a week, makes the skip final.
 - A proposal left untouched is re-notified the following day and archived after a
   week. Notifications are withdrawn once their decision is made, so an
   outstanding message always means an outstanding decision.

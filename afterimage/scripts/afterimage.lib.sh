@@ -30,7 +30,10 @@ source "/zpool/catallenya/ntfy/ntfy.lib.sh"
 # events came from one screenshot. `File` is neither: it is what the *.png glob cannot
 # see, which is why it is stranded rather than skipped.
 # shellcheck disable=SC2034  # consumed by systemd/contract.sh
-NTFY_VERBS=(Stuck Unlinked Skipped Passed Stranded Flagged Abandoned)
+# `Refused` is published by the CONTAINER (server.ts, a Replace that found the event
+# edited since), hand-built like system-ntfy.sh; declared here so the vocabulary is
+# complete in one place. See ntfy/MESSAGES.md § 8b.
+NTFY_VERBS=(Stuck Unlinked Skipped Passed Stranded Flagged Abandoned Refused)
 # shellcheck disable=SC2034  # consumed by systemd/contract.sh
 NTFY_NOUNS=(Screenshot Event File)
 
@@ -350,13 +353,103 @@ record_actions() {
     local base="$1" id="$2" rec="$3" ev alt
     ev="$(cat "${rec}/proposal.json" 2>/dev/null)" || return 1
     [[ -n "$ev" ]] || return 1
-    if [[ -f "${rec}/event.alt.ics" && -f "${rec}/proposal.alt.json" ]]; then
+    if clash_asks "$rec"; then
+        clash_actions "$base" "$id" "$(jq -r 'if .replace then 1 else 0 end' "${rec}/clash.json")"
+    elif [[ -f "${rec}/event.alt.ics" && -f "${rec}/proposal.alt.json" ]]; then
         alt="$(cat "${rec}/proposal.alt.json")"
         capture_actions "$base" "$id" \
             "$(safe_label "$ev" "$alt" Add)" "$(safe_label "$alt" "$ev" Alternative)"
     else
         capture_actions "$base" "$id" "$(safe_label "$ev" "$ev" Add)"
     fi
+}
+
+# --- already in the calendar? ------------------------------------------------
+# Decided by clash_check.py, in code, against the calendar itself — see its header
+# for the verdicts and why the model is not asked. Built 2026-11-26 after the physio
+# schedule arrived twice and five sessions were added a second time.
+#
+# THE RULE THE WHOLE FEATURE IS HELD TO: every event either lands in the calendar or
+# sits on the phone with a button. A skip is never silent — duplicates go under one
+# note that can still add them all — and any doubt proposes the event as before.
+
+# clash_verdict <event-json> <exclude-id>... -> the verdict JSON, ALWAYS. A checker
+# that crashed, hung or printed garbage reads as "unchecked", which proposes the event
+# normally; nothing about this check may ever cost a capture its proposal.
+clash_verdict() {
+    local ev="$1" out ex; shift
+    ex="$(IFS=,; printf '%s' "$*")"
+    if out="$(timeout 60 python3 -I "${SCRIPT_DIR}/clash_check.py" --exclude "$ex" <<<"$ev")" \
+       && jq -e '.verdict | strings' <<<"$out" >/dev/null 2>&1; then
+        printf '%s' "$out"
+    else
+        printf '{"verdict":"unchecked","existing":[],"replace":null,"waiting":[],"error":"checker failed"}'
+    fi
+}
+
+# clash_asks <record-dir> -> true when this record's buttons are the clash question
+# (Keep existing / Replace / Keep both) rather than Add/Discard. Only an update or a
+# clash asks, and never on a record with an alternative time: those keep their day
+# buttons, because "Keep existing" would also throw the other day away (case I,
+# owner's pick 2026-11-26). The clash is then only written in the body.
+clash_asks() {
+    local rec="$1"
+    [[ -f "${rec}/clash.json" && ! -f "${rec}/event.alt.ics" ]] || return 1
+    jq -e '.verdict == "update" or .verdict == "clash"' "${rec}/clash.json" >/dev/null 2>&1
+}
+
+# clash_actions <base> <id> <replace 0|1> -> the clash question's buttons.
+# Keep existing IS Discard and Keep both IS Add — the same routes, so a correction
+# inside the two-minute window works on them exactly as it always has. Replace is
+# left off when clash_check.py found no single, non-repeating, non-feed target.
+clash_actions() {
+    local base="$1" id="$2" replace="${3:-0}" a
+    a="http, Keep existing, ${base}/afterimage/${id}/drop, method=POST, headers.X-Afterimage=1"
+    (( replace )) && \
+        a+="; http, Replace, ${base}/afterimage/${id}/replace, method=POST, headers.X-Afterimage=1"
+    a+="; http, Keep both, ${base}/afterimage/${id}/add, method=POST, headers.X-Afterimage=1"
+    printf '%s' "$a"
+}
+
+# dup_actions <base> <group-id> -> the Skipped note's buttons. One pair for the whole
+# screenshot: ntfy allows three buttons, so a note listing five skips cannot carry
+# five. Add all anyway is the safety net for a wrong match; OK clears the note.
+dup_actions() {
+    printf 'http, Add all anyway, %s/afterimage/%s/addall, method=POST, headers.X-Afterimage=1; ' "$1" "$2"
+    printf 'http, OK, %s/afterimage/%s/dropall, method=POST, headers.X-Afterimage=1' "$1" "$2"
+}
+
+# clash_facts <record-dir> -> one fact per line for the body, from clash.json. Written
+# as complete statements, no stub labels and no full stops (ntfy/MESSAGES.md § 3).
+# Shared by the triage and the sweep's nudge, so the reminder says what the original
+# said rather than dropping the reason the buttons look different.
+clash_facts() {
+    local f="${1}/clash.json" on="" d
+    [[ -f "$f" ]] || return 0
+    # With an alternative date on screen, "at this time" is ambiguous: the check only
+    # ever looks at the FIRST reading, so the clash may not exist on the other day at
+    # all (Lunch with Sam, 3 Dec vs 2 Dec, 2026-11-26). Name the day it is true for.
+    if [[ -f "${1}/event.alt.ics" ]] && d="$(jq -r '.date // empty' "${1}/proposal.json" 2>/dev/null)" && [[ -n "$d" ]]; then
+        on=" on $(date -d "$d" '+%a %-d %b' 2>/dev/null || printf '%s' "$d")"
+    fi
+    jq -r --arg on "$on" '
+      (.existing // []) as $e
+      | (if .verdict == "duplicate" then
+           "Already in your calendar at this time\($on) as \($e[0].summary)"
+         elif .verdict == "update" then
+           "Looks like an update to \($e[0].summary), already in your calendar\($on)"
+         elif .verdict == "clash" then
+           (if ($e | length) == 1 then "You already have \($e[0].summary) at this time\($on)"
+            else "You already have \($e | length) events at this time\($on): \([$e[].summary] | join(", "))" end)
+         elif .verdict == "unchecked" then "Could not check your calendar for clashes"
+         else empty end),
+        (if (.waiting // []) | length > 0 then "Already proposed and waiting for your tap" else empty end),
+        (if (.verdict == "update" or .verdict == "clash") and .replace == null and ($e | length) == 1 then
+           (if $e[0].recurring then "It repeats, so it can only be kept or kept alongside"
+            elif $e[0].feed then "It comes from a calendar feed, so it can only be kept or kept alongside"
+            else empty end)
+         else empty end)
+    ' "$f" 2>/dev/null
 }
 
 # fork_record <src-record> <dst-record> <ext> <capture-group-id>
@@ -556,11 +649,16 @@ _record_outcome() {
     local id="$1" o=""
     if [[ -f "${ARCHIVE_DIR}/${id}/decision.json" ]]; then
         o="$(jq -r '.outcome // ""' "${ARCHIVE_DIR}/${id}/decision.json" 2>/dev/null)"
+    elif [[ -f "${PENDING_DIR}/${id}/duplicate.json" ]]; then
+        o=duplicate
     elif [[ -d "${PENDING_DIR}/${id}" ]]; then
         o=pending
     fi
+    # `duplicate` is NOT `discarded`: the prompt reads "discarded by the user" as "do
+    # not build on this", and a skipped duplicate is an event the user DOES have.
     case "$o" in
-        add|add_alt)       echo added ;;
+        add|add_alt|replace) echo added ;;
+        duplicate)         echo already ;;
         discard|undone)    echo discarded ;;
         pending)           echo waiting ;;
         ignored)           echo expired ;;
@@ -587,10 +685,11 @@ memory_render() {
             [[ -n "$o" ]] && n[$o]=$(( ${n[$o]:-0} + 1 ))
         done < <(jq -r '(.ids // [.id])[]' <<<"$e")
         outcomes=""
-        for o in added discarded waiting expired nothing failed; do
+        for o in added already discarded waiting expired nothing failed; do
             [[ -n "${n[$o]:-}" ]] || continue
             case "$o" in
                 added)     tag="added by the user" ;;
+                already)   tag="already in the calendar, not added again" ;;
                 discarded) tag="discarded by the user" ;;
                 waiting)   tag="not tapped yet" ;;
                 expired)   tag="never tapped, expired" ;;

@@ -187,6 +187,24 @@ for rec in "${records[@]}"; do
 
     age_h=$(( (now - $(stat -c %Y "${rec}/proposal.json")) / 3600 ))
 
+    # --- already in the calendar ---
+    # A duplicate the triage filed under one Skipped note. Never nudged: the event is
+    # in the calendar already, so there is nothing to remind about, and a nudge per
+    # record would undo the one-note design. It keeps its record for the same 7 days
+    # as a proposal so Add all anyway still works, then archives as `duplicate` —
+    # NOT `ignored`, which the memory would read as "never tapped, expired".
+    if [[ -f "${rec}/duplicate.json" ]]; then
+        if (( age_h >= IGNORE_AFTER_HOURS )); then
+            (( DRY )) && { log "would archive duplicate ${id:0:8} (${age_h}h)"; continue; }
+            if archive_record "$id" "$rec" duplicate "already in the calendar, not added within ${age_h}h"; then
+                ignored=$((ignored + 1)); log "duplicate ${id:0:8} archived (${age_h}h)"
+            else
+                FAILED=$((FAILED + 1)); log "  !! could not archive duplicate ${id:0:8}"
+            fi
+        fi
+        continue
+    fi
+
     # --- expire ---
     if (( age_h >= IGNORE_AFTER_HOURS )); then
         (( DRY )) && { log "would archive ${id:0:8} as ignored (${age_h}h)"; continue; }
@@ -225,7 +243,13 @@ for rec in "${records[@]}"; do
         fi
         [[ -n "$nudge_loc" ]] && nudge_facts+=("$nudge_loc")
         [[ -n "$nudge_conf" ]] && nudge_facts+=("$nudge_conf")
+        # The clash, if there was one: the nudge carries the same buttons as the
+        # original (record_actions), so it must carry the reason for them too.
+        while IFS= read -r cf; do [[ -n "$cf" ]] && nudge_facts+=("$cf"); done < <(clash_facts "$rec")
         nudge_facts+=("Proposed ${age_h}h ago, no action yet")
+        clash_mark=""
+        clash_asks "$rec" && \
+            clash_mark="$(title_mark "$(jq -r 'if .verdict == "update" then "Update" else "Clash" end' "${rec}/clash.json")") "
         if base="$(capture_base_url)" && actions="$(record_actions "$base" "$id" "$rec")"; then
             # The nudge used to hardcode [Add] [Discard], which dropped the
             # ALTERNATIVE button — while event.alt.ics sat on disk and the ?alt=1
@@ -237,7 +261,7 @@ for rec in "${records[@]}"; do
             # the phone ends up with one notification rather than two. Deliberately
             # retract-then-publish and not an in-place update: an update may be
             # applied silently, and a nudge that does not alert is not a nudge.
-            notify_nudge "$(title_quote "$title" "$(title_age "$age_h")")" \
+            notify_nudge "$(title_quote "$title" "${clash_mark}$(title_age "$age_h")")" \
                    "$(body_fact "${nudge_facts[@]}")" \
                    "$id" "$actions"
             : > "${rec}/renotified"

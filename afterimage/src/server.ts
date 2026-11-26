@@ -157,13 +157,13 @@ async function retractResolved(id: string): Promise<void> {
 // be swapped back.
 const CORRECT_WINDOW_S = Number(process.env.CORRECT_WINDOW_S ?? 120);
 
-type Recent = { outcome: "add" | "add_alt"; dir: string; calendar?: string };
+type Recent = { outcome: "add" | "add_alt" | "replace"; dir: string; calendar?: string };
 
 async function recentAdd(id: string): Promise<Recent | null> {
   const dir = spool("archive", id);
   try {
     const d = JSON.parse(await readFile(`${dir}/decision.json`, "utf8"));
-    if (d.outcome !== "add" && d.outcome !== "add_alt") return null;
+    if (d.outcome !== "add" && d.outcome !== "add_alt" && d.outcome !== "replace") return null;
     if (Date.now() - Date.parse(d.decided_at) > CORRECT_WINDOW_S * 1000) return null;
     const p = JSON.parse(await readFile(`${dir}/proposal.json`, "utf8"));
     return { outcome: d.outcome, dir, calendar: p.calendar };
@@ -181,6 +181,57 @@ async function restamp(dir: string, outcome: string, note: string): Promise<void
 const itemUrl = (calendar: string | undefined, id: string) =>
   `${RADICALE}/${DAV_USER}/${calendar === "birthday" ? CAL.birthday : CAL.general}/${id}.ics`;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// --- the clash question: Replace, and undoing it ---------------------------------
+// clash.json is written by the host triage (clash_check.py) and names at most ONE
+// event to replace, with the ETag it had when the proposal was built. Three rules,
+// each a way an event could otherwise be lost (reviewed with the owner 2026-11-26):
+//   1. Refuse if that event changed since: the owner is replacing what they SAW.
+//   2. Add the new event FIRST and delete the old one only after that worked, so a
+//      failed write can never leave neither.
+//   3. Keep a copy of the old one in the record. Discard or Keep both arriving
+//      inside the correction window restores it — but that window only catches a
+//      notification the app happened to repaint (see retractResolved); it is NOT a
+//      reachable undo, and the copy is what makes a restore by hand possible.
+// A target that repeats or comes from a feed is never offered (the triage decides);
+// a path that does not look like one of ours is refused here as well.
+const davAuth = { authorization: `Basic ${DAV_B64}` };
+const okPath = (p: unknown): p is string =>
+  typeof p === "string" && p.startsWith(`/${DAV_USER}/`) && p.endsWith(".ics") && !p.includes("..");
+const davUrl = (p: string) => RADICALE + p.split("/").map(encodeURIComponent).join("/");
+
+// The one notification this container PUBLISHES rather than retracts. Hand-built like
+// ntfy/system-ntfy.sh (TS cannot source kinds.sh), in the grammar of
+// `title_count Refused 1 Event`; plain text, so a calendar title needs no escaping.
+// Best effort: the tap's answer already says what happened.
+async function refused(summary: string, why: string): Promise<void> {
+  if (!NTFY_URL) return;
+  const clean = (t: string) => t.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 200);
+  try {
+    await fetch(`${NTFY_URL}/${NTFY_TOPIC}`, {
+      method: "POST", headers: { title: "Refused: 1 Event" },
+      body: `\u2022 ${clean(summary) || "Untitled"}\n\n${why}`, signal: AbortSignal.timeout(5000),
+    });
+  } catch (e: any) {
+    console.log(`[refused notice failed] ${e?.message ?? e}`);
+  }
+}
+
+// Put back the event a Replace deleted. If-None-Match: a 412 means it is back already.
+async function restoreReplaced(dir: string): Promise<boolean> {
+  try {
+    const r = JSON.parse(await readFile(`${dir}/replaced.json`, "utf8"));
+    if (!okPath(r.path)) return false;
+    const res = await fetch(davUrl(r.path), {
+      method: "PUT",
+      headers: { ...davAuth, "content-type": "text/calendar", "if-none-match": "*" },
+      body: await readFile(`${dir}/replaced.ics`, "utf8"),
+    });
+    return res.status === 201 || res.status === 204 || res.status === 412;
+  } catch {
+    return false;
+  }
+}
 // Full 8-byte signature, not just the first four: the trailing \r\n\x1a\n is what
 // makes it a PNG rather than any file that happens to start with those bytes.
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]; // the macOS client
@@ -273,6 +324,14 @@ async function handleAdd(id: string, alt: boolean): Promise<Response> {
     // file, and the 502 leaves the record pending for a retry — in both the buttons
     // are still the way to act, and taking them away would strand the capture.
     const prior = await recentAdd(id);
+    if (prior && prior.outcome === "replace" && !alt) {
+      // Keep both, inside the window after a Replace: the new event is in, so put the
+      // old one back beside it.
+      if (!(await restoreReplaced(prior.dir))) return json({ error: "could not restore the replaced event" }, 502);
+      await restamp(prior.dir, "add", "kept both after replace");
+      await retractResolved(id);
+      return json({ ok: true, restored: true });
+    }
     if (prior) {
       const want = alt ? "add_alt" : "add";
       if (prior.outcome === want) {
@@ -361,6 +420,11 @@ async function handleDrop(id: string): Promise<Response> {
   if (!existsSync(spool("pending", id))) {
     const prior = await recentAdd(id);
     if (prior) {
+      // After a Replace, undo is two steps and the restore goes FIRST: if it fails,
+      // both events are in the calendar rather than neither.
+      if (prior.outcome === "replace" && !(await restoreReplaced(prior.dir))) {
+        return json({ error: "could not restore the replaced event" }, 502);
+      }
       // Discard inside the correction window: take the event back out. A 404 from
       // Radicale means it is already gone, which is the state the owner asked for.
       const res = await fetch(itemUrl(prior.calendar, id), {
@@ -383,6 +447,183 @@ async function handleDrop(id: string): Promise<Response> {
   await archive(id, "discard");
   await rm(spool("incoming", `${id}.png`), { force: true });
   return json({ ok: true });
+}
+
+// POST /afterimage/:id/replace — the Replace button on a clash. Also reachable inside
+// the correction window after Keep both, when the new event is already in.
+async function handleReplace(id: string): Promise<Response> {
+  let dir = spool("pending", id);
+  let fromArchive = false;
+  if (!existsSync(dir)) {
+    const prior = await recentAdd(id);
+    if (!prior) {
+      await retractResolved(id);
+      return json({ error: "no pending record" }, 404);
+    }
+    if (prior.outcome === "replace") {
+      await retractResolved(id);
+      return json({ ok: true, status: "already" });
+    }
+    dir = prior.dir;
+    fromArchive = true;
+  }
+
+  let target: { path?: string; etag?: string; summary?: string } | null = null;
+  let proposal: { calendar?: string };
+  let ics: string;
+  try {
+    target = JSON.parse(await readFile(`${dir}/clash.json`, "utf8")).replace ?? null;
+    proposal = JSON.parse(await readFile(`${dir}/proposal.json`, "utf8"));
+    ics = await readFile(`${dir}/event.ics`, "utf8");
+  } catch {
+    return json({ error: "record incomplete" }, 409);
+  }
+  if (!target || !okPath(target.path) || !target.etag) return json({ error: "replace not offered" }, 409);
+  const summary = target.summary ?? "";
+
+  const putNew = async () => {
+    if (fromArchive) return true; // Keep both already put it in
+    const r = await fetch(itemUrl(proposal.calendar, id), {
+      method: "PUT",
+      headers: { ...davAuth, "content-type": "text/calendar", "if-none-match": "*" },
+      body: ics,
+    });
+    return r.status === 201 || r.status === 204 || r.status === 412;
+  };
+  const finish = async (outcome: string, note: string) => {
+    if (fromArchive) {
+      await restamp(dir, outcome, note);
+      await retractResolved(id);
+    } else {
+      await archive(id, outcome, note);
+    }
+  };
+
+  const old = await fetch(davUrl(target.path), { headers: davAuth });
+  if (old.status === 404) {
+    // Gone already: nothing to replace, so this is an Add.
+    if (!(await putNew())) return json({ error: "caldav put failed" }, 502);
+    await finish("add", "replace: the old event was already gone");
+    return json({ ok: true, replaced: false });
+  }
+  if (old.status !== 200) return json({ error: "caldav get failed", status: old.status }, 502);
+  if (old.headers.get("etag") !== target.etag) {
+    // Rule 1. From pending the record stays, buttons live: the owner decides again.
+    // From the archive (Keep both was tapped first) both events are already in.
+    await refused(summary, fromArchive
+      ? "It was changed after this was proposed, so nothing was replaced. Both events are in your calendar."
+      : "It was changed after this was proposed, so nothing was replaced. The proposal is still waiting.");
+    return json({ error: "changed since proposed" }, 409);
+  }
+  // Another tap may have resolved this record while the GET was in flight (two
+  // taps inside a repaint land milliseconds apart). Writing replaced.ics then would
+  // recreate a stray pending/<id>/, and going on would delete an event the other
+  // tap meant to keep.
+  const stillMine = () => fromArchive || existsSync(spool("pending", id));
+  if (!stillMine()) return json({ error: "already resolved by another tap" }, 409);
+  await Bun.write(`${dir}/replaced.ics`, await old.text());
+  await Bun.write(`${dir}/replaced.json`, JSON.stringify({ path: target.path, summary }));
+
+  if (!(await putNew())) return json({ error: "caldav put failed" }, 502); // rule 2: nothing deleted
+
+  if (!stillMine()) {
+    // Resolved by another tap during the PUT. Delete nothing of the old event, and
+    // take the new one back out ONLY if that tap was Keep existing: Keep both writes
+    // the very same item (same href), so removing it then would lose the event that
+    // tap asked for.
+    let other = "";
+    try { other = JSON.parse(await readFile(spool("archive", id, "decision.json"), "utf8")).outcome ?? ""; } catch { /* unknown: keep */ }
+    if (other === "discard") await fetch(itemUrl(proposal.calendar, id), { method: "DELETE", headers: davAuth });
+    return json({ error: "already resolved by another tap" }, 409);
+  }
+  const del = await fetch(davUrl(target.path), { method: "DELETE", headers: { ...davAuth, "if-match": target.etag } });
+  if (del.status === 200 || del.status === 204 || del.status === 404) {
+    await finish("replace", `caldav delete ${del.status}`);
+    return json({ ok: true, replaced: true });
+  }
+  // The new event is in and the old one could not be removed: both are kept, which
+  // loses nothing, and the owner is told.
+  await finish("add", `replace: old event not deleted, caldav ${del.status}`);
+  await refused(summary, del.status === 412
+    ? "It was changed while being replaced, so both events are in your calendar."
+    : "It could not be removed, so both events are in your calendar.");
+  return json({ ok: true, replaced: false, kept_both: true });
+}
+
+// Every member of a Skipped note's group, from whichever member's duplicate.json is
+// still readable — the group record itself may already be archived.
+async function groupIds(gid: string): Promise<string[] | null> {
+  for (const where of ["pending", "archive"]) {
+    try {
+      const g = JSON.parse(await readFile(spool(where, gid, "duplicate.json"), "utf8"));
+      if (Array.isArray(g.ids)) return g.ids.filter((x: unknown) => typeof x === "string" && UUID.test(x));
+    } catch { /* try the next place */ }
+  }
+  return null;
+}
+
+// POST /afterimage/:gid/addall — Add all anyway. The ordinary Add, once per member.
+// A member already archived as `duplicate` (OK tapped, or the 7 days ran out) is
+// still added: whenever this button is tapped, the owner is saying "these are not
+// duplicates", and refusing that would be the one place a skip became a loss.
+async function handleAddAll(gid: string): Promise<Response> {
+  const ids = await groupIds(gid);
+  if (!ids) {
+    await retractResolved(gid);
+    return json({ error: "no such group" }, 404);
+  }
+  let failed = 0;
+  // The group's own record goes LAST, and only if every other one landed. Adding it
+  // archives it, and archiving withdraws the note (its sequence id IS the group id) —
+  // so done first, one later failure would leave a pending record with no button
+  // anywhere. Kept pending, the note stays and the tap can simply be repeated.
+  const order = [...ids.filter((x) => x !== gid), ...(ids.includes(gid) ? [gid] : [])];
+  for (const id of order) {
+    if (id === gid && failed) break;
+    if (existsSync(spool("pending", id))) {
+      if ((await handleAdd(id, false)).status !== 200) failed++;
+      continue;
+    }
+    const dir = spool("archive", id);
+    try {
+      const d = JSON.parse(await readFile(`${dir}/decision.json`, "utf8"));
+      if (d.outcome !== "duplicate") continue; // added, or decided otherwise already
+      const p = JSON.parse(await readFile(`${dir}/proposal.json`, "utf8"));
+      const res = await fetch(itemUrl(p.calendar, id), {
+        method: "PUT",
+        headers: { ...davAuth, "content-type": "text/calendar", "if-none-match": "*" },
+        body: await readFile(`${dir}/event.ics`, "utf8"),
+      });
+      if (res.status !== 201 && res.status !== 204 && res.status !== 412) { failed++; continue; }
+      await restamp(dir, "add", `add all anyway, caldav ${res.status}`);
+    } catch {
+      failed++;
+    }
+  }
+  // Retracted only when every one landed: a partial failure keeps the button, which
+  // is safe to tap again (each Add is create-only).
+  if (failed) return json({ error: "some events were not added", failed }, 502);
+  await retractResolved(gid);
+  return json({ ok: true, added: ids.length });
+}
+
+// POST /afterimage/:gid/dropall — OK. Files every still-pending member as
+// `duplicate`. Answers 409 when there was nothing left to file, for the same reason
+// a Discard on a resolved record does: ok-while-doing-nothing is the 2026-07-27 bug.
+async function handleDropAll(gid: string): Promise<Response> {
+  const ids = await groupIds(gid);
+  if (!ids) {
+    await retractResolved(gid);
+    return json({ error: "no such group" }, 404);
+  }
+  let filed = 0;
+  for (const id of ids) {
+    if (!existsSync(spool("pending", id))) continue;
+    await archive(id, "duplicate", "already in the calendar, OK tapped");
+    filed++;
+  }
+  await retractResolved(gid);
+  return filed ? json({ ok: true, filed }) : json({ error: "already resolved", id: gid }, 409);
 }
 
 Bun.serve({
@@ -413,7 +654,7 @@ Bun.serve({
       });
     }
 
-    const m = url.pathname.match(/^\/afterimage(?:\/([^/]+)\/(add|drop))?\/?$/);
+    const m = url.pathname.match(/^\/afterimage(?:\/([^/]+)\/(add|drop|replace|addall|dropall))?\/?$/);
     if (!m) return json({ error: "not found" }, 404);
 
     // Require a custom header on EVERY /afterimage route — the upload included.
@@ -443,8 +684,11 @@ Bun.serve({
     if (!UUID.test(id)) return json({ error: "bad id" }, 400); // reject path traversal
     if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
 
-    const res = action === "add"
-      ? await handleAdd(id, url.searchParams.get("alt") === "1")
+    const res =
+      action === "add" ? await handleAdd(id, url.searchParams.get("alt") === "1")
+      : action === "replace" ? await handleReplace(id)
+      : action === "addall" ? await handleAddAll(id)
+      : action === "dropall" ? await handleDropAll(id)
       : await handleDrop(id);
     // Without this the browser blocks the caller from reading its own response, so
     // a tap that actually worked still reports a network error.

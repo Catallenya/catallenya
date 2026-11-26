@@ -141,6 +141,8 @@ notify_event() {
     # lifted off a screenshot, so it is the one shape in the repo with no verb. The
     # constructor is also what caps it, and it caps the NAME rather than the bracket.
     disp_title="$(title_quote "$title" "$(title_pos "$n" "$of")")"
+    # Recomputed below once the alternative is known: a clash only changes the
+    # title (and the buttons) when it is asked about, see clash_asks.
     ev_date="$(jq -r '.date'             <<<"$ev")"
     ev_end_date="$(jq -r '.end_date // ""' <<<"$ev")"
     [[ "$ev_end_date" == "null" || "$ev_end_date" == "$ev_date" ]] && ev_end_date=""
@@ -226,6 +228,10 @@ notify_event() {
     # The meeting link, IN FULL. Add writes it into the calendar as a link you can tap,
     # and it came off a screenshot, so this is the one place to see it before it does.
     [[ -n "$ev_conf" ]] && facts+=("$ev_conf")
+    # What the calendar already holds at this time, from clash.json. Last among the
+    # facts: the event comes first, the reason the buttons differ second.
+    local cf
+    while IFS= read -r cf; do [[ -n "$cf" ]] && facts+=("$cf"); done < <(clash_facts "$erec")
     # The calendar name is NOT shown. It read "General" on almost everything,
     # which told the user nothing they had not already assumed, and the one case
     # it was informative for — a birthday — announces itself in the title. Routing
@@ -299,7 +305,16 @@ notify_event() {
     # compared with itself, which yields its own time. safe_label carries the
     # whitelist backstop and capture_actions the URL shape — both in the lib, so
     # the sweep's nudge builds the same buttons rather than its own weaker set.
-    if (( has_alt )); then
+    if clash_asks "$erec"; then
+        # The clash question. Keep existing / [Replace] / Keep both, and a title that
+        # says why the buttons are not Add/Discard. clash_asks is false when an
+        # alternative was rendered, so has_alt is 0 on this branch by construction.
+        local verdict_mark
+        verdict_mark="$(title_mark "$(jq -r 'if .verdict == "update" then "Update" else "Clash" end' "${erec}/clash.json")")"
+        disp_title="$(title_quote "$title" "${verdict_mark}$(t="$(title_pos "$n" "$of")"; [[ -n "$t" ]] && printf ' %s' "$t")")"
+        actions="$(clash_actions "$base" "$eid" "$(jq -r 'if .replace then 1 else 0 end' "${erec}/clash.json")")"
+        log "  [${n}/${of}] ${title} — ${ev_date} ${ev_start:-all day} ($(jq -r .verdict "${erec}/clash.json") with $(jq -r '[.existing[].summary] | join(", ")' "${erec}/clash.json"))"
+    elif (( has_alt )); then
         primary="$(safe_label "$ev" "$alt_json" Add)"
         alt_label="$(safe_label "$alt_json" "$ev" Alternative)"
         actions="$(capture_actions "$base" "$eid" "$primary" "$alt_label")"
@@ -583,6 +598,37 @@ for png in "${pngs[@]}"; do
         notify_receipt "$(title_count Passed "$n_past" Event)" "$body"
     }
 
+    # dup_item <event-json> -> "Physio with Bertrand, Tue 24 Nov 16:00"
+    dup_item() {
+        local d t
+        d="$(jq -r '.date' <<<"$1")"
+        t="$(jq -r 'if .all_day or (.start_time == null) then "all day" else .start_time end' <<<"$1")"
+        printf '%s, %s %s' "$(jq -r '.title // "Untitled"' <<<"$1")" \
+            "$(date -d "$d" '+%a %-d %b' 2>/dev/null || printf '%s' "$d")" "$t"
+    }
+
+    # dup_note — the one notification for every event from this screenshot that is
+    # already in the calendar. Each keeps its own record in pending/ (proposal and
+    # .ics rendered, exactly as if it had been proposed), so [Add all anyway] is the
+    # ordinary Add run once per record. The first record's id is the group: it is the
+    # note's sequence id, and every member's duplicate.json names the whole group so
+    # the container can find the rest from any of them.
+    dup_note() {
+        local gid="${dup_eids[0]}" d body base n=${#dup_eids[@]}
+        for d in "${dup_eids[@]}"; do
+            jq -n --arg g "$gid" '{group:$g, ids:$ARGS.positional}' --args "${dup_eids[@]}" \
+                > "${PENDING_DIR}/${d}/duplicate.json"
+        done
+        body="$(body_join "$(body_list "${dup_items[@]}")" \
+            "Already in your calendar, so these were not proposed again. If a match is wrong, Add all anyway puts them all in. OK, or a week untouched, makes the skip final.")"
+        if base="$(capture_base_url)"; then
+            notify_proposal "$(title_count Skipped "$n" Event)" "$body" "$(dup_actions "$base" "$gid")" "$gid"
+        else
+            notify_fault "$(title_count Skipped "$n" Event)" "$body" "$gid"
+        fi
+        log "  ${n} event(s) already in the calendar, one note"
+    }
+
     # Nothing left to act on: the capture resolves here, with one note.
     if (( n_up == 0 )); then
         OK=$((OK + 1))
@@ -599,7 +645,7 @@ for png in "${pngs[@]}"; do
     # event whose record could not be built: these arrays are paired with `upcoming`
     # by INDEX, and a list that compacts on failure hands every later event the wrong
     # record and drops the last one entirely.
-    eids=(); erecs=()
+    eids=(); erecs=(); dup_eids=(); dup_items=()
     while IFS=$'\t' read -r fo_eid fo_erec; do
         eids+=("$fo_eid"); erecs+=("$fo_erec")
     done < <(fan_out_records "$id" "$rec" "$ext" "$n_up")
@@ -638,10 +684,32 @@ for png in "${pngs[@]}"; do
             continue
         fi
 
+        # Already in the calendar? Asked of the calendar, in code (clash_check.py). The
+        # siblings from this same screenshot are excluded, or each would find the
+        # others' still-pending records "waiting" and say so on every notification.
+        cv="$(clash_verdict "$ev" "${eids[@]}")"
+        cv_verdict="$(jq -r '.verdict' <<<"$cv")"
+        # A DUPLICATE is filed, not proposed — but only without an alternative time:
+        # the other day is not in the calendar, and skipping would take its button away.
+        if [[ "$cv_verdict" == duplicate ]] && (( $(jq -r '.alternatives | length' <<<"$ev") == 0 )); then
+            jq -c . <<<"$cv" > "${erec}/clash.json"
+            dup_eids+=("$eid")
+            # WHAT it matched, as a detail line under the item: a shared word can match
+            # the wrong event, and without this the note could not show it.
+            dup_items+=("$(dup_item "$ev")"$'\t'"Matches $(jq -r '.existing[0].summary // "an event"' <<<"$cv")")
+            log "  [$((k+1))/${n_up}] $(jq -r '.title // "Untitled"' <<<"$ev") — already in the calendar, filed under one note"
+            OK=$((OK + 1)); emitted=$((emitted + 1))
+            continue
+        fi
+        if [[ "$cv_verdict" != none ]] || (( $(jq -r '.waiting | length' <<<"$cv") > 0 )); then
+            jq -c . <<<"$cv" > "${erec}/clash.json"
+        fi
+
         notify_event "$eid" "$erec" "$ev" "$((k + 1))" "$n_up" "$ev_dropped"
         OK=$((OK + 1)); emitted=$((emitted + 1))
     done
 
+    (( ${#dup_eids[@]} )) && dup_note
     (( n_past )) && { past_note; log "  ${n_past} event(s) already passed, collapsed into one note"; }
     (( emitted )) || log "  no usable events from this capture"
 done

@@ -559,6 +559,11 @@ happened to make the call, since the state they compare is shared. Built with
 | parked 7d from first failure | `Abandoned: 1 Screenshot` |
 | needs-human untouched 24h | `Still Flagged: Kene [1d]` · **Discard** |
 | proposal untouched 24h | `Kene [1d]` |
+| events already in the calendar (one note per screenshot) | `Skipped: 5 Events` · **Add all anyway** · **OK** |
+| same start, different title | `Lunch [Clash]` · **Keep existing** · **Replace** · **Keep both** |
+| same start and title, new room or end time | `Physio [Update]` · same three buttons |
+| clash untouched 24h | `Lunch [Clash] [1d]` |
+| Replace tapped on an event edited since — sent by the **container** | `Refused: 1 Event` |
 | strays the `*.png` glob can't see | `Stranded: 3 Files` |
 | a HEIC photo that will not decode | `Stranded: 1 Screenshot` |
 | anything parked | `Model Paused: 2 Screenshots [Unpaid]` |
@@ -797,6 +802,15 @@ None of the four can call `ntfy/kinds.sh` — a Go binary, a Python app, a POSIX
 function outside the repo, and a job on someone else's runner — so all four match the
 grammar **by hand**, exactly as `ntfy/system-ntfy.sh` does. That is **five hand-matched
 publishers**, and the number should not grow: each is a place the gate cannot fully reach.
+
+**One more is this repo's own, which makes SIX hand-matched publishers, and it is
+listed here for the same reason** (2026-11-26):
+the afterimage CONTAINER publishes `Refused: 1 Event` when a Replace tap finds the event
+it would delete was edited after the proposal was built, or could not be deleted.
+`server.ts` is TypeScript and cannot source `kinds.sh`, so the title is hand-built in
+`title_count`'s shape and the body is one `•` fact and prose, sent as plain text so a
+calendar title needs no escaping. `Refused` is declared in afterimage's `NTFY_VERBS`.
+It is the only message the container sends; everything else it does is a retract.
 
 ### GitHub Actions
 
