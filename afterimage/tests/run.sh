@@ -1415,7 +1415,9 @@ is "waiting is said, not skipped (case B)" "$(clash_facts "$CR_DIR")" "Already p
 printf '{"verdict":"unchecked","existing":[],"replace":null,"waiting":[]}' > "${CR_DIR}/clash.json"
 is "an unreadable calendar is said" "$(clash_facts "$CR_DIR")" "Could not check your calendar for clashes"
 hasnt "and proposes normally" "$(record_actions "$B" X "$CR_DIR")" "Keep existing"
-for f in "$(clash_facts "$CR_DIR")"; do hasnt "facts carry no full stop" "${f: -1}" "."; done
+# Every line, not the whole block: a quoted $(...) in a for loop runs once (SC2066).
+printf '{"verdict":"clash","existing":[{"summary":"A"},{"summary":"B"}],"replace":null,"waiting":["x"]}' > "${CR_DIR}/clash.json"
+while IFS= read -r f; do hasnt "fact '${f}' carries no full stop" "${f: -1}" "."; done < <(clash_facts "$CR_DIR")
 rm -rf "$CR_DIR"
 
 # The checker must never cost a proposal: a crash reads as unchecked.
