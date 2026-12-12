@@ -202,6 +202,7 @@ fi
 REPORT="$(docker exec -i -e PREVIOUS_COUNT="$previous" "$CONTAINER" python3 - <<'PY'
 import json
 import os
+import re
 import time
 import urllib.request
 
@@ -212,6 +213,16 @@ QUIET_AFTER = 30 * 86400
 # Floor for "should have checked by now". Every check interval here is minutes, but a
 # future weekly watch would false-positive on a fixed floor, hence max(3x interval, 6h).
 STALL_FLOOR = 6 * 3600
+# A site that turns this box away on SOME checks (yellowpaige, since 2026-11) leaves
+# last_error set most mornings while the watch still gets through now and then, so the
+# daily alert said "the last check was blocked", never "this watch is blind". A refusal
+# is therefore reported only once no fetch has succeeded for this long (owner, 2026-12-12).
+#
+# ONLY refusals get the grace. Every other error (a 404, DNS, a filter that stopped
+# matching) is reported at once, and must be: last-checksum.txt is written BEFORE the
+# filter runs, so a permanently broken filter still looks freshly fetched here.
+BLOCKED_GRACE = 2 * 86400
+BLOCKED = re.compile(r"\b(401|403|429)\b")
 
 with open("/datastore/changedetection.json") as fh:
     token = json.load(fh)["settings"]["application"]["api_access_token"]
@@ -221,6 +232,18 @@ def api(path):
     req = urllib.request.Request(BASE + path, headers={"x-api-key": token})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.load(resp)
+
+
+def last_good_fetch(uuid):
+    """When a page last came back, or 0 if unknown (which reports, never hides).
+
+    The API does not expose this. It is a LOWER bound: a fetch identical to the one
+    before does not rewrite the file, so the error is towards alerting early.
+    """
+    try:
+        return os.path.getmtime(f"/datastore/{uuid}/last-checksum.txt")
+    except OSError:
+        return 0
 
 
 def interval_seconds(watch, default_seconds):
@@ -294,8 +317,18 @@ for uuid in watches:
         continue
 
     if w.get("last_error"):
-        problem("BROKEN", title, str(w["last_error"])[:200])
-        continue
+        error = str(w["last_error"])[:200]
+        good = last_good_fetch(uuid)
+        if not BLOCKED.search(error):
+            problem("BROKEN", title, error)
+            continue
+        if now - good > BLOCKED_GRACE:
+            since = f"{(now - good) / 86400:.1f}d" if good else "an unknown time"
+            problem("BROKEN", title, f"blocked, no successful check for {since}: {error}")
+            continue
+        # Within the grace: not a finding, but not an all-clear either. The host logs
+        # this line and holds back the recovery. The checks below still apply.
+        print(f"BLOCKED_RECENTLY={title}: last good fetch {(now - good) / 3600:.0f}h ago, {error}")
 
     last_checked = w.get("last_checked") or 0
     overdue_after = max(3 * interval_seconds(w, global_default), STALL_FLOOR)
@@ -337,7 +370,10 @@ PY
 current="$(sed -n 's/^WATCH_COUNT=\([0-9][0-9]*\)$/\1/p' <<<"$REPORT" | head -1)"
 # `|| true`: grep -v exits 1 when it emits nothing, which is the ordinary case of a
 # healthy run whose only output was the marker.
-REPORT="$(grep -v '^WATCH_COUNT=' <<<"$REPORT" || true)"
+blocked="$(sed -n 's/^BLOCKED_RECENTLY=//p' <<<"$REPORT")"
+REPORT="$(grep -vE '^(WATCH_COUNT|BLOCKED_RECENTLY)=' <<<"$REPORT" || true)"
+# Journal only: the one place a tolerated block can be looked up afterwards.
+[[ -z "$blocked" ]] || printf 'blocked, within the grace: %s\n' "$blocked"
 
 if [[ -n "$current" ]]; then
     # A bookkeeping failure must not fail the check — the watches were read and the
@@ -352,8 +388,9 @@ fi
 # Silence is the healthy state, matching restic.staleness — no OnSuccess chatter.
 if [[ -n "${REPORT//[[:space:]]/}" ]]; then
     send_alert "$(report_title "$REPORT")" "$(report_body "$REPORT")" "$REPORT"
-elif [[ -n "$current" ]]; then
-    # Clean, AND the API answered (the WATCH_COUNT marker arrived) — only then is the
+elif [[ -n "$current" && -z "$blocked" ]]; then
+    # Clean, no watch blocked on its last check (that would make "being checked again"
+    # untrue), AND the API answered (the WATCH_COUNT marker arrived) — only then is the
     # silence a real all-clear rather than a run that saw nothing. A watch whose site
     # came back turns its finding on the phone into "<Watch>: Working" (ntfy.lib.sh
     # fault_close, the recovery rule). A lost recovery fails the unit, like a lost alert.
