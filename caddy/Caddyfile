@@ -353,3 +353,26 @@ http://share.catallenya.com {
 	import security_headers
 	reverse_proxy karakeep:3000
 }
+
+{$TAILNET_DOMAIN}.{$TAILNET_DNS_NAME}:{$MITSUME_REVERSE_PROXY_PORT} {
+	import security_headers
+
+	# The sync client connects to bare /sync, hence both forms. The server refuses a
+	# websocket whose Origin does not match Host; reverse_proxy passes Host unchanged.
+	@sync path /sync /sync/*
+	handle @sync {
+		uri strip_prefix /sync
+		reverse_proxy mitsume-sync:1234
+	}
+
+	handle_path /blobs/* {
+		request_body {
+			max_size 64MB
+		}
+		reverse_proxy mitsume-blobs:8080
+	}
+
+	handle {
+		reverse_proxy mitsume:80
+	}
+}

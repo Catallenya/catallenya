@@ -199,6 +199,7 @@ services:
       PIGEONHOLE_REVERSE_PROXY_PORT: ${PIGEONHOLE_REVERSE_PROXY_PORT}
       EBOOKS_REVERSE_PROXY_PORT: ${EBOOKS_REVERSE_PROXY_PORT}
       KARAKEEP_REVERSE_PROXY_PORT: ${KARAKEEP_REVERSE_PROXY_PORT}
+      MITSUME_REVERSE_PROXY_PORT: ${MITSUME_REVERSE_PROXY_PORT}
       SHARE_AUTH_HASH: ${SHARE_AUTH_HASH}
       ARCHIVEBOX_READING_KEY: ${ARCHIVEBOX_READING_KEY}
     ports:
@@ -220,6 +221,7 @@ services:
       - 127.0.0.1:${PIGEONHOLE_REVERSE_PROXY_PORT}:${PIGEONHOLE_REVERSE_PROXY_PORT}
       - 127.0.0.1:${EBOOKS_REVERSE_PROXY_PORT}:${EBOOKS_REVERSE_PROXY_PORT}
       - 127.0.0.1:${KARAKEEP_REVERSE_PROXY_PORT}:${KARAKEEP_REVERSE_PROXY_PORT}
+      - 127.0.0.1:${MITSUME_REVERSE_PROXY_PORT}:${MITSUME_REVERSE_PROXY_PORT}
     volumes:
       - ${ZPOOL_VOLUME}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - ${ZPOOL_VOLUME}/caddy/flags:/flags:ro
@@ -800,6 +802,86 @@ services:
       - flame.type=application
       - flame.name=hitome
       - flame.icon=custom
+      - com.centurylinklabs.watchtower.enable=true
+
+  # mitsume (notes): the static web app plus two backends, all behind ONE Caddy site.
+  # None has a login, by design: the tailnet is the only lock, so never give any of
+  # them a `ports:` line or a public route.
+  mitsume:
+    container_name: mitsume
+    image: ghcr.io/miraiconcepts/mitsume:latest
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE # its Caddy listens on :80
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/version.json"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
+
+  mitsume-sync:
+    container_name: mitsume-sync
+    image: ghcr.io/miraiconcepts/mitsume-sync:latest # runs as uid 1000
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    volumes:
+      - ${ZPOOL_VOLUME}/mitsume/sync:/data # documents.sqlite, the only real copy of the notes
+      - ${ZPOOL_VOLUME}/mitsume/dump:/dump # restic.backup.sh writes the nightly copy here
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:1234/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
+
+  mitsume-blobs:
+    container_name: mitsume-blobs
+    image: ghcr.io/miraiconcepts/mitsume-blobs:latest # runs as uid 1000
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp # its Caddy keeps config state there
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE # listens on 8080, but its caddy binary carries this file capability and will not exec without it
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    volumes:
+      - ${ZPOOL_VOLUME}/mitsume/blobs:/blobs
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    labels:
       - com.centurylinklabs.watchtower.enable=true
 
   ntfy:

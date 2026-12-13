@@ -86,6 +86,32 @@ else
     fi
 fi
 
+# mitsume, the same way: VACUUM INTO runs inside the mitsume-sync container through
+# Node's built-in SQLite. restic takes this dump and mitsume/blobs, never the live
+# mitsume/sync. Dumped BEFORE restic reads the blobs, so an image the dump refers to
+# is already on disk.
+MITSUME_DUMP_DIR=/zpool/catallenya/mitsume/dump
+mkdir -p ${MITSUME_DUMP_DIR}
+if ! docker ps --format '{{.Names}}' | grep -qx mitsume-sync; then
+    echo "mitsume-sync container not running; skipping SQLite backup." >&2
+else
+    echo "Backing up mitsume SQLite database..." >&2
+    # VACUUM INTO refuses to write over an existing file.
+    rm -f ${MITSUME_DUMP_DIR}/documents.sqlite.tmp
+    if docker exec mitsume-sync node -e '
+        const { DatabaseSync } = require("node:sqlite");
+        const db = new DatabaseSync("/data/documents.sqlite", { readOnly: true });
+        db.prepare("VACUUM INTO ?").run("/dump/documents.sqlite.tmp");
+        db.close();
+    '; then
+        mv ${MITSUME_DUMP_DIR}/documents.sqlite.tmp ${MITSUME_DUMP_DIR}/documents.sqlite
+        echo "mitsume SQLite backup complete." >&2
+    else
+        rm -f ${MITSUME_DUMP_DIR}/documents.sqlite.tmp
+        echo "mitsume dump FAILED; keeping the previous dump and continuing." >&2
+    fi
+fi
+
 # Build --exclude flags — one per path (restic requires a separate flag each time).
 EXCLUDES=""
 for target in ${RESTIC_EXCLUDE_TARGETS}; do

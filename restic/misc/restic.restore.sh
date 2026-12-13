@@ -84,3 +84,22 @@ restic -r "${RESTIC_DRIVER}:${RESTIC_RCLONE_REMOTE}:${RESTIC_BACKUP_LOCATION}" \
 #
 #   3. Start it, then rebuild search from the admin panel (Reindex all bookmarks):
 #        docker compose up -d karakeep
+#
+# --- mitsume restore ---
+# Same shape again: backup.sh runs `VACUUM INTO` inside mitsume-sync, writing
+# mitsume/dump/documents.sqlite. restic takes that dump and mitsume/blobs, never the
+# live mitsume/sync. To restore:
+#
+#   1. Stop the two backends:
+#        docker compose stop mitsume-sync mitsume-blobs
+#
+#   2. Put the dump and the images back, removing stale WAL:
+#        rm -f /zpool/catallenya/mitsume/sync/documents.sqlite-wal \
+#              /zpool/catallenya/mitsume/sync/documents.sqlite-shm
+#        cp ${RESTIC_RESTORE_TARGET}/zpool/catallenya/mitsume/dump/documents.sqlite \
+#           /zpool/catallenya/mitsume/sync/documents.sqlite
+#        cp -a ${RESTIC_RESTORE_TARGET}/zpool/catallenya/mitsume/blobs \
+#              /zpool/catallenya/mitsume/
+#
+#   3. Start them (both folders must be owned by uid 1000):
+#        docker compose up -d mitsume-sync mitsume-blobs
