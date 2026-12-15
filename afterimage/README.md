@@ -36,6 +36,13 @@ writes the approved ones to a private calendar server.
   notification says so. The Skipped note names what each event matched, and a
   word like "birthday" or "dinner" never makes a match on its own. Tapping OK, or
   leaving the note for a week, makes the skip final.
+- A message that cancels something takes events away. The model reads what was
+  cancelled and for which dates; code finds the matching events in the calendar, by
+  the person or the kind of appointment, and each gets its own Remove and Keep
+  buttons. Nothing is removed without a tap, an event edited since is refused, and a
+  copy is kept in the record. Repeating and feed events, and cancellations that match
+  nothing, are reported instead. A move is a removal and an addition, asked apart.
+- An event that is only an offer or a question is proposed marked Not confirmed.
 - A proposal left untouched is re-notified the following day and archived after a
   week. Notifications are withdrawn once their decision is made, so an
   outstanding message always means an outstanding decision.

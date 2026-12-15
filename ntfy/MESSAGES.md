@@ -64,7 +64,7 @@ missing prefix is what makes that difference readable on a lock screen.
 
 ---
 
-## 2. The vocabulary — 24 verbs
+## 2. The vocabulary — 25 verbs
 
 | Verb | Class | Means |
 |---|---|---|
@@ -78,6 +78,7 @@ missing prefix is what makes that difference readable on a lock screen.
 | `Stranded` | situation | a file the pipeline cannot act on at all |
 | `Passed` | afterimage | the event is already in the past |
 | `Unlinked` | afterimage | staged, but no callback URL could be built |
+| `Unmatched` | afterimage | something was cancelled, and no removable event was found for it |
 | `Staged` | pigeonhole | proposed, awaiting a tap |
 | `Blocked` | pigeonhole | the document itself cannot be filed |
 | `Binned` | pigeonhole | moved to `bin/` after 7 days |
@@ -93,7 +94,7 @@ missing prefix is what makes that difference readable on a lock screen.
 | `Archived` | grayjay | a video you were told had failed is safely in ArchiveBox after all |
 | `Still ` | prefix | a nudge |
 
-**Every one is a past participle.** 23 end in `-ed`; `Stuck` is the single irregular and
+**Every one is a past participle.** 24 end in `-ed`; `Stuck` is the single irregular and
 is listed in `NTFY_IRREGULAR_VERBS`. The gate checks this (§9).
 
 ---
@@ -563,7 +564,10 @@ happened to make the call, since the state they compare is shared. Built with
 | same start, different title | `Lunch [Clash]` · **Keep existing** · **Replace** · **Keep both** |
 | same start and title, new room or end time | `Physio [Update]` · same three buttons |
 | clash untouched 24h | `Lunch [Clash] [1d]` |
-| Replace tapped on an event edited since — sent by the **container** | `Refused: 1 Event` |
+| a message cancels an event in the calendar, one each | `Physio [Cancelled]` · **Remove** · **Keep** |
+| the same, untouched 24h | `Physio [Cancelled] [1d]` |
+| cancelled, but not found, repeating or from a feed | `Unmatched: 1 Cancellation` |
+| Replace or Remove tapped on an event edited since — sent by the **container** | `Refused: 1 Event` |
 | strays the `*.png` glob can't see | `Stranded: 3 Files` |
 | a HEIC photo that will not decode | `Stranded: 1 Screenshot` |
 | anything parked | `Model Paused: 2 Screenshots [Unpaid]` |
@@ -805,7 +809,7 @@ publishers**, and the number should not grow: each is a place the gate cannot fu
 
 **One more is this repo's own, which makes SIX hand-matched publishers, and it is
 listed here for the same reason** (2026-11-26):
-the afterimage CONTAINER publishes `Refused: 1 Event` when a Replace tap finds the event
+the afterimage CONTAINER publishes `Refused: 1 Event` when a Replace or Remove tap finds the event
 it would delete was edited after the proposal was built, or could not be deleted.
 `server.ts` is TypeScript and cannot source `kinds.sh`, so the title is hand-built in
 `title_count`'s shape and the body is one `•` fact and prose, sent as plain text so a

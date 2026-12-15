@@ -10,6 +10,7 @@ reviewed with the owner on 2026-11-26: a skip must never happen where the event 
 not genuinely already there.
 """
 
+import datetime as dt
 import http.server
 import json
 import os
@@ -18,7 +19,9 @@ import sys
 import tempfile
 import threading
 import unittest
+from zoneinfo import ZoneInfo
 
+SGT = ZoneInfo("Asia/Singapore")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "scripts", "clash_check.py")
 
@@ -106,7 +109,7 @@ PHYSIO = {"calendar": "general", "title": "Physio with Bertrand", "date": "2026-
           "conference": None, "description": None, "alternatives": []}
 
 
-class ClashTest(unittest.TestCase):
+class CalendarCase(unittest.TestCase):
     def setUp(self):
         self.dav = FakeDav()
         self.tmp = tempfile.TemporaryDirectory()
@@ -121,6 +124,8 @@ class ClashTest(unittest.TestCase):
         self.dav.server.server_close()
         self.tmp.cleanup()
 
+
+class ClashTest(CalendarCase):
     def check(self, ev=None, exclude=""):
         ev = {**PHYSIO, **(ev or {})}
         p = subprocess.run([sys.executable, "-I", SCRIPT, "--exclude", exclude],
@@ -352,6 +357,93 @@ class ClashTest(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout)["verdict"], "unchecked")
 
 
+class CancelledTest(CalendarCase):
+    """clash_check.py --cancelled: which calendar events does a message take away?
+    Dates are relative, because an event already over is never offered."""
+
+    def day(self, n):
+        return dt.datetime.now(SGT).date() + dt.timedelta(days=n)
+
+    def at(self, n, hh, mm=0):
+        return f"{self.day(n):%Y%m%d}T{hh - 8:02d}{mm:02d}00Z"  # SGT clock, hh >= 8
+
+    def add(self, name, n, title, hh=14, mm=30, extra="", coll="gen"):
+        self.dav.put(coll, f"{name}.ics", ics(vevent(name, self.at(n, hh, mm), None, title, extra=extra)))
+
+    def cancel(self, title="Physio with Sam", lo=10, hi=15, keywords=(), start=None):
+        c = {"title": title, "keywords": list(keywords), "start_time": start,
+             "date_from": lo if not isinstance(lo, int) else self.day(lo).isoformat(),
+             "date_to": hi if not isinstance(hi, int) else self.day(hi).isoformat()}
+        p = subprocess.run([sys.executable, "-I", SCRIPT, "--cancelled"], input=json.dumps([c]),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        v = json.loads(p.stdout)
+        return [e["event"]["title"] for e in v["remove"]], v
+
+    def test_cancel_range_finds_both_and_nothing_outside(self):
+        for name, n in (("before", 9), ("first", 10), ("last", 15), ("after", 16)):
+            self.add(name, n, "Physio with Sam")
+        _, v = self.cancel()
+        self.assertEqual([e["target"]["path"] for e in v["remove"]],
+                         ["/carrein/gen/first.ics", "/carrein/gen/last.ics"])
+        self.assertEqual(v["remove"][0]["target"]["etag"], '"etag-first.ics"')
+        self.assertEqual(v["remove"][0]["event"]["start_time"], "14:30")
+        self.assertEqual(v["unmatched"], [])
+
+    def test_cancel_matches_kind_or_person_but_not_neither(self):
+        # The owner's pick: a plain "Physio" is offered, and so is the wrong dinner.
+        self.add("a", 11, "Physio")
+        self.add("b", 12, "Dinner with Sam")
+        self.add("c", 13, "Dentist")
+        self.assertEqual(self.cancel(title="Physio with Samuel")[0], ["Physio"])
+        self.assertEqual(self.cancel(title="Physio with Sam")[0], ["Physio", "Dinner with Sam"])
+
+    def test_cancel_keywords_reach_another_name(self):
+        self.add("a", 11, "MoveMed")
+        self.assertEqual(self.cancel()[0], [])
+        self.assertEqual(self.cancel(keywords=["movemed"])[0], ["MoveMed"])
+
+    def test_cancel_no_match_is_reported(self):
+        got, v = self.cancel()
+        self.assertEqual(got, [])
+        self.assertIn("No matching event found", v["unmatched"][0]["why"])
+
+    def test_cancel_stated_time_narrows_but_never_empties(self):
+        self.add("a", 11, "Physio", 10, 0)
+        self.add("b", 11, "Physio review", 16, 0)
+        self.assertEqual(self.cancel(lo=11, hi=11, start="16:00")[0], ["Physio review"])
+        self.assertEqual(self.cancel(lo=11, hi=11, start="12:00")[0], ["Physio", "Physio review"])
+
+    def test_cancel_repeating_and_feed_are_only_reported(self):
+        self.add("s", 11, "Physio", extra="RRULE:FREQ=WEEKLY\r\n")
+        self.add("filmhouse-1@hitome", 12, "Sam", extra="TRANSP:OPAQUE\r\n", coll="filmhouse")
+        got, v = self.cancel()
+        self.assertEqual(got, [])
+        self.assertIn("repeats", v["unmatched"][0]["why"])
+        self.assertIn("feed", v["unmatched"][1]["why"])
+
+    def test_cancel_past_events_are_not_offered(self):
+        self.add("a", -2, "Physio")
+        self.assertEqual(self.cancel(lo=-5, hi=5)[0], [])
+
+    def test_cancel_undated_offers_only_the_soonest(self):
+        self.add("b", 20, "Physio")
+        self.add("a", 11, "Physio")
+        _, v = self.cancel(lo=None, hi=None)
+        self.assertEqual([e["target"]["path"] for e in v["remove"]], ["/carrein/gen/a.ics"])
+
+    def test_cancel_all_day_event_by_its_own_date(self):
+        d, e = self.day(10), self.day(11)
+        self.dav.put("gen", "t.ics", ics(vevent("t", f"{d:%Y%m%d}", f"{e:%Y%m%d}", "Physio camp")))
+        self.assertEqual(self.cancel(lo=10, hi=10)[0], ["Physio camp"])
+        self.assertEqual(self.cancel(lo=11, hi=11)[0], [])
+
+    def test_cancel_bad_dates_and_dead_calendar_are_reported(self):
+        self.assertIn("dates", self.cancel(lo="2026-02-30", hi="x")[1]["unmatched"][0]["why"])
+        self.dav.down = True
+        self.assertIn("calendar", self.cancel()[1]["unmatched"][0]["why"])
+
+
 class TriageRunTest(unittest.TestCase):
     """The REAL afterimage.triage.sh, end to end, on one screenshot of four events.
 
@@ -364,7 +456,6 @@ class TriageRunTest(unittest.TestCase):
     """
 
     def setUp(self):
-        import datetime as dt
         self.dav = FakeDav()
         self.tmp = tempfile.TemporaryDirectory()
         t = self.tmp.name
@@ -392,6 +483,7 @@ class TriageRunTest(unittest.TestCase):
                      event("Physio with Bertrand", self.d["b"], "14:30"),
                      event("Lunch with Sam", self.d["c"], "14:30"),
                      event("Physio with Bertrand", self.d["e"], "14:30")]}
+        reply = self.change_reply(reply, event)
         body = json.dumps({"id": "msg", "type": "message", "role": "assistant",
                            "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1},
                            "content": [{"type": "text", "text": json.dumps(reply)}]}).encode()
@@ -435,6 +527,9 @@ class TriageRunTest(unittest.TestCase):
             s.server_close()
         self.tmp.cleanup()
 
+    def change_reply(self, reply, event):
+        return reply
+
     def test_one_screenshot_four_events(self):
         p = subprocess.run(["bash", self.triage], capture_output=True, text=True, env=self.env, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -476,6 +571,93 @@ class TriageRunTest(unittest.TestCase):
         self.assertEqual(skipped[0][3], groups[0]["group"])
         for g in groups[0]["ids"]:
             self.assertTrue(os.path.exists(os.path.join(pend, g, "event.ics")), g)
+
+
+class CancelRunTest(TriageRunTest):
+    """The clinic message of 2026-12-15: two sessions cancelled, a third booked, and a
+    replacement offered at the SAME time as a cancelled one. The replacement shares
+    "physio" and the start with the event being cancelled, so without the exclusion it
+    is filed as a duplicate and never proposed."""
+
+    test_one_screenshot_four_events = None
+
+    def change_reply(self, reply, event):
+        a, b, e = self.d["a"], self.d["b"], self.d["e"]
+        offered = {**event("Physio with Alex", a, "15:00"), "confirmed": False}
+        booked = {**event("Physio with Bertrand", e, "14:30"), "confirmed": True}
+        self.cancels = [{"title": "Physio with Bertrand", "keywords": [], "start_time": None,
+                         "date_from": a.isoformat(), "date_to": b.isoformat()}]
+        if "only" in self._testMethodName:
+            self.cancels.append({**self.cancels[0], "title": "Haircut"})
+            return {**reply, "is_event": False, "events": [], "cancellations": self.cancels}
+        if "human" in self._testMethodName:
+            return {**reply, "needs_human": True, "reason": "No date.", "events": [],
+                    "cancellations": self.cancels}
+        return {**reply, "events": [offered, booked], "events_seen": 2, "cancellations": self.cancels}
+
+    def go(self):
+        p = subprocess.run(["bash", self.triage], capture_output=True, text=True, env=self.env, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return [m.split("\x1f") for m in read(self.log).split("\x1e") if m]
+
+    def assert_removals(self, sent):
+        rm = [m for m in sent if "/remove," in m[2]]
+        self.assertEqual([m[0] for m in rm], ["Physio with Bertrand [Cancelled]"] * 2)
+        for m, name in zip(rm, ("p1", "p2")):
+            self.assertIn("Keep", m[2])
+            rec = os.path.join(self.tmp.name, "data", "pending", m[3])
+            self.assertEqual(json.loads(read(os.path.join(rec, "remove.json")))["path"], f"/carrein/gen/{name}.ics")
+            self.assertFalse(os.path.exists(os.path.join(rec, "event.ics")))
+        return rm
+
+    def test_cancel_book_and_offer(self):
+        sent = self.go()
+        self.assertEqual(len(sent), 4, [m[0] for m in sent])
+        rm = self.assert_removals(sent)
+        self.assertIn("15:00", rm[0][1])
+        offer = [m for m in sent if m[0].startswith("Physio with Alex")]
+        self.assertEqual(len(offer), 1)
+        self.assertIn("/add,", offer[0][2])
+        self.assertIn("Not confirmed", offer[0][1])
+        booked = [m for m in sent if m[0].startswith("Physio with Bertrand") and "/add," in m[2]]
+        self.assertEqual(len(booked), 1)
+        self.assertNotIn("Not confirmed", booked[0][1])
+        ids = json.loads(read(os.path.join(self.tmp.name, "data", "memory.jsonl")).splitlines()[0])["ids"]
+        self.assertEqual(sorted(ids), sorted(m[3] for m in sent))
+
+    def test_cancel_only(self):
+        sent = self.go()
+        self.assertEqual(len(sent), 3, [m[0] for m in sent])
+        self.assert_removals(sent)
+        self.assertEqual(sent[2][0], "Unmatched: 1 Cancellation")
+        self.assertIn("Haircut", sent[2][1])
+
+    def test_cancel_beside_needs_human_keeps_both(self):
+        sent = self.go()
+        self.assert_removals(sent)
+        self.assertEqual([m[0] for m in sent if m[0].startswith("Flagged")], ["Flagged: 1 Event"])
+
+    def test_cancel_untapped_is_nudged_with_its_own_buttons(self):
+        self.go()
+        data = os.path.join(self.tmp.name, "data")
+        old = dt.datetime.now().timestamp() - 26 * 3600
+        for r in os.listdir(os.path.join(data, "pending")):
+            os.utime(os.path.join(data, "pending", r, "proposal.json"), (old, old))
+        real = os.path.join(os.path.dirname(HERE), "scripts")
+        line = 'source "${SELF_DIR}/afterimage.lib.sh"'
+        src, tri = read(os.path.join(real, "afterimage.sweep.sh")), read(self.triage)
+        hook = tri[tri.index(f'source "{real}/afterimage.lib.sh"'):tri.index("retract() { :; }\n") + 17]
+        self.assertIn(line, src)
+        sweep = os.path.join(self.tmp.name, "sweep.sh")
+        write(sweep, src.replace(line, hook, 1))
+        os.remove(self.log)
+        p = subprocess.run(["bash", sweep], capture_output=True, text=True, env=self.env, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        sent = [m.split("\x1f") for m in read(self.log).split("\x1e") if m]
+        rm = [m for m in sent if "/remove," in m[2]]
+        self.assertEqual([m[0] for m in rm], ["Physio with Bertrand [Cancelled] [1d]"] * 2)
+        self.assertNotIn("/add,", rm[0][2])
+        self.assertEqual(sum("Not confirmed" in m[1] for m in sent), 1)
 
 
 if __name__ == "__main__":

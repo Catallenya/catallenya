@@ -57,6 +57,7 @@ for fn in log die _load_env hdr_safe notify retract paused_sync archive_record c
           diff_axis event_is_past parked_ids parked_reason ai_reason \
           api_class api_post ai_build_request ai_extract \
           clean_proposal validate_proposal md_escape triage_route write_context add_usage \
+          cancelled_lookup remove_actions event_facts \
           fork_record fan_out_records memory_remember memory_link memory_render \
           is_heic heic_to_jpeg clash_verdict clash_asks clash_actions dup_actions clash_facts; do
     declare -F "$fn" >/dev/null && ok "$fn defined" || bad "$fn defined" "a function" "missing"
@@ -65,7 +66,7 @@ done
 # And that the scripts only call helpers that exist.
 for src in "${SCRIPT_DIR}/afterimage.triage.sh" "${SCRIPT_DIR}/afterimage.sweep.sh"; do
     missing=""
-    for fn in $(grep -ohE '\b(log|die|notify|retract|paused_sync|archive_record|capture_base_url|image_mime|image_ext|button_label|safe_label|capture_actions|record_actions|diff_axis|event_is_past|parked_ids|parked_reason|ai_reason|api_post|ai_build_request|ai_extract|clean_proposal|validate_proposal|md_escape|triage_route|write_context|add_usage|fork_record|fan_out_records|is_heic|heic_to_jpeg|clash_verdict|clash_asks|clash_actions|dup_actions|clash_facts)\b' "$src" | sort -u); do
+    for fn in $(grep -ohE '\b(log|die|notify|retract|paused_sync|archive_record|capture_base_url|image_mime|image_ext|button_label|safe_label|capture_actions|record_actions|diff_axis|event_is_past|parked_ids|parked_reason|ai_reason|api_post|ai_build_request|ai_extract|clean_proposal|validate_proposal|md_escape|triage_route|write_context|add_usage|fork_record|fan_out_records|cancelled_lookup|remove_actions|event_facts|is_heic|heic_to_jpeg|clash_verdict|clash_asks|clash_actions|dup_actions|clash_facts)\b' "$src" | sort -u); do
         declare -F "$fn" >/dev/null || missing="${missing} ${fn}"
     done
     [[ -z "$missing" ]] && ok "$(basename "$src") calls only defined helpers" \
@@ -642,10 +643,16 @@ is "events carry a required conference" \
    "$(jq -r '.properties.events.items | (.properties | has("conference")) and (.required | index("conference") != null)' <<<"$CAPTURE_SCHEMA")" \
    "true"
 
-PROMPT="$(bash -c 'source "$1"; source_only=1
-                   sed -n "/^triage_prompt()/,/^}/p" "$2" > /tmp/.tp.$$; . /tmp/.tp.$$
-                   triage_prompt "Monday 2026-07-27 22:16"; rm -f /tmp/.tp.$$' \
+PROMPT="$(bash -c 'source "$1"; . <(sed -n "/^triage_prompt()/,/^}/p" "$2")
+                   triage_prompt "Monday 2026-07-27 22:16"' \
           _ "${SCRIPT_DIR}/afterimage.lib.sh" "${SCRIPT_DIR}/afterimage.triage.sh" 2>/dev/null)"
+
+# Cancellations and unsettled offers (the clinic message of 2026-12-15).
+is "a reply must carry cancellations, and confirmed on each event" \
+   "$(jq -r '(.required | index("cancellations") != null) and (.properties.events.items.required | index("confirmed") != null)' <<<"$CAPTURE_SCHEMA")" \
+   "true"
+has "the prompt explains cancellations" "$PROMPT" "- cancellations: plans this screenshot says are OFF"
+has "an offered replacement is its own event" "$PROMPT" "is its OWN entry in events"
 
 # A missing time used to escalate to needs_human, which gave the user a dead end.
 has "no time means all-day"          "$PROMPT" "NO TIME SHOWN"

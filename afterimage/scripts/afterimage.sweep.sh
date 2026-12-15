@@ -229,20 +229,7 @@ for rec in "${records[@]}"; do
         #
         # `date -d` falls back to the raw value, so an unparseable date still shows
         # something rather than an empty line.
-        nudge_date="$(jq -r '.date // ""' "${rec}/proposal.json")"
-        nudge_start="$(jq -r 'if .all_day then "" else (.start_time // "") end' "${rec}/proposal.json")"
-        nudge_end="$(jq -r 'if .all_day then "" else (.end_time // "") end' "${rec}/proposal.json")"
-        nudge_loc="$(jq -r '.location // ""' "${rec}/proposal.json")"
-        nudge_conf="$(jq -r '.conference // ""' "${rec}/proposal.json")"
-        nudge_facts=()
-        [[ -n "$nudge_date" ]] && nudge_facts+=("$(date -d "$nudge_date" '+%A, %-d %B %Y' 2>/dev/null || printf '%s' "$nudge_date")")
-        if [[ "$(jq -r '.all_day' "${rec}/proposal.json")" == "true" ]]; then
-            nudge_facts+=("All day")
-        elif [[ -n "$nudge_start" ]]; then
-            [[ -n "$nudge_end" ]] && nudge_facts+=("${nudge_start} - ${nudge_end}") || nudge_facts+=("$nudge_start")
-        fi
-        [[ -n "$nudge_loc" ]] && nudge_facts+=("$nudge_loc")
-        [[ -n "$nudge_conf" ]] && nudge_facts+=("$nudge_conf")
+        mapfile -t nudge_facts < <(event_facts "$(cat "${rec}/proposal.json")")
         # The clash, if there was one: the nudge carries the same buttons as the
         # original (record_actions), so it must carry the reason for them too.
         while IFS= read -r cf; do [[ -n "$cf" ]] && nudge_facts+=("$cf"); done < <(clash_facts "$rec")
@@ -250,6 +237,7 @@ for rec in "${records[@]}"; do
         clash_mark=""
         clash_asks "$rec" && \
             clash_mark="$(title_mark "$(jq -r 'if .verdict == "update" then "Update" else "Clash" end' "${rec}/clash.json")") "
+        [[ -f "${rec}/remove.json" ]] && clash_mark="$(title_mark Cancelled) "
         if base="$(capture_base_url)" && actions="$(record_actions "$base" "$id" "$rec")"; then
             # The nudge used to hardcode [Add] [Discard], which dropped the
             # ALTERNATIVE button — while event.alt.ics sat on disk and the ?alt=1

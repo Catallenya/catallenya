@@ -50,6 +50,14 @@ Recurring events are expanded here for plain FREQ/INTERVAL/COUNT/UNTIL rules and
 BY* parts a client writes that only restate DTSTART. Anything more elaborate is not
 expanded — the series is then simply not matched, which can only cost a duplicate.
 
+CANCELLATIONS (2026-12-15). `clash_check.py --cancelled < cancellations.json` is the
+other question: which calendar events does a message like "Sam is away 17 to 22
+December, I will cancel those" mean? Every event in the date range sharing a word
+with the cancellation, person OR kind, generic words included: each match is asked
+about with Remove / Keep, so a wrong guess costs a tap and a missed one leaves a dead
+appointment. A repeating or feed event is matched but only reported, for Replace's
+reasons. Output: {"remove": [{"event", "target"}], "unmatched": [{"title", "why"}]}.
+
 Env (test seams, never set in production):
   AFTERIMAGE_DAV_BASE    http://host:port/carrein/ — default asks docker for radicale's IP
   AFTERIMAGE_DAV_SECRET  base64(user:password) file — default afterimage/dav-secret
@@ -429,7 +437,8 @@ def waiting(pending_dir, ev, start, exclude):
         return out
     for rid in names:
         rec = os.path.join(pending_dir, rid)
-        if rid in exclude or os.path.exists(os.path.join(rec, "duplicate.json")):
+        if rid in exclude or any(os.path.exists(os.path.join(rec, f))
+                                 for f in ("duplicate.json", "remove.json")):
             continue
         try:
             with open(os.path.join(rec, "proposal.json")) as f:
@@ -471,10 +480,113 @@ def judge(ev, found):
     return verdict, (similar + [e for e in at if e not in similar]), target
 
 
+# --- cancellations ----------------------------------------------------------------
+
+# With no date in the message, only the soonest match inside this many days is offered.
+UNDATED_DAYS = 60
+
+
+def day_range(c, today):
+    """(first, last, dated) local dates, or ValueError."""
+    lo, hi = c.get("date_from"), c.get("date_to")
+    if not lo and not hi:
+        return today, today + dt.timedelta(days=UNDATED_DAYS), False
+    lo, hi = dt.date.fromisoformat(lo or hi), dt.date.fromisoformat(hi or lo)
+    if hi < lo:
+        raise ValueError("range ends before it starts")
+    return lo, hi, True
+
+
+def local_days(e):
+    """First and last SGT date an instance touches."""
+    if is_date(e["start"]):
+        return e["start"], max(e["start"], e["end"] - dt.timedelta(days=1))
+    start, end = fs.instant(e["start"]), fs.instant(e["end"])
+    # An event ending at midnight does not touch the next day.
+    last = max(start, end - dt.timedelta(seconds=1))
+    return start.astimezone(SGT).date(), last.astimezone(SGT).date()
+
+
+def as_proposal(e):
+    """A calendar event in the proposal's shape, so the triage and the sweep print it
+    with the code they already have."""
+    first, last = local_days(e)
+    timed = not is_date(e["start"])
+    clock = lambda t: f"{fs.instant(t).astimezone(SGT):%H:%M}"  # noqa: E731
+    return {"calendar": "general", "title": e["summary"] or "Untitled", "date": first.isoformat(),
+            "end_date": last.isoformat() if last != first else None,
+            "start_time": clock(e["start"]) if timed else None,
+            "end_time": clock(e["end"]) if timed and e["end"] != e["start"] else None,
+            "all_day": not timed, "timezone": DEFAULT_TZ, "recurrence": "none",
+            "location": e["location"] or None, "conference": None, "description": None,
+            "confirmed": True, "alternatives": []}
+
+
+def cancelled(items, dav, now):
+    remove, unmatched, seen = [], [], set()
+    today = now.astimezone(SGT).date()
+
+    def miss(c, why):
+        unmatched.append({"title": c.get("title") or "Untitled", "why": why})
+
+    for c in items:
+        try:
+            first, last, dated = day_range(c, today)
+        except (ValueError, TypeError):
+            miss(c, "Its dates could not be read")
+            continue
+        span = show(first) + (f" to {show(last)}" if last != first else "")
+        lo = dt.datetime(first.year, first.month, first.day, tzinfo=dt.timezone.utc) - dt.timedelta(days=1)
+        hi = dt.datetime(last.year, last.month, last.day, tzinfo=dt.timezone.utc) + dt.timedelta(days=2)
+        try:
+            found = existing(dav(), lo, hi, set())
+        except Exception as e:  # noqa: BLE001 — reported, never fatal
+            log(f"calendar unreadable: {e}")
+            miss(c, "Your calendar could not be read")
+            continue
+        wanted = " ".join([c.get("title") or ""] + [k for k in c.get("keywords") or [] if isinstance(k, str)])
+        hits = []
+        for e in found:
+            a, b = local_days(e)
+            over = b < today if is_date(e["start"]) else fs.instant(e["end"]) < now
+            if a <= last and b >= first and not over and share_word(e["summary"], wanted):
+                hits.append(e)
+        hits.sort(key=lambda e: (local_days(e)[0], str(as_proposal(e)["start_time"] or "")))
+        if c.get("start_time"):
+            # A stated time narrows, and never empties: the calendar may be the one
+            # that has it wrong.
+            hits = [e for e in hits if as_proposal(e)["start_time"] == c["start_time"]] or hits
+        if not dated:
+            hits = hits[:1]
+        if not hits:
+            miss(c, f"No matching event found, {span}" if dated else "No matching event found")
+            continue
+        for e in hits:
+            key = (e["path"], str(e["start"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            blocked = ("It repeats, so remove that date yourself" if e["recurring"] else
+                       "It comes from a calendar feed, so it cannot be removed here" if e["feed"] else
+                       None if e["etag"] else "It could not be read fully")
+            if blocked:
+                unmatched.append({"title": f"{e['summary'] or 'Untitled'}, {show(e['start'])}", "why": blocked})
+            else:
+                remove.append({"event": as_proposal(e), "target": {
+                    "path": e["path"], "etag": e["etag"], "summary": e["summary"]}})
+    return {"remove": remove, "unmatched": unmatched}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exclude", default="")
+    ap.add_argument("--cancelled", action="store_true")
     args = ap.parse_args()
+    if args.cancelled:
+        # Not under the catch-all below: a crash here exits non-zero, and the triage
+        # reports every cancellation as unread rather than as a verdict.
+        print(json.dumps(cancelled(json.load(sys.stdin), Dav, dt.datetime.now(dt.timezone.utc))))
+        return
     exclude = {x for x in args.exclude.split(",") if x}
     ev = json.load(sys.stdin)
 
@@ -506,6 +618,8 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:  # noqa: BLE001
+        if "--cancelled" in sys.argv:
+            raise
         # A malformed event is the triage's to reject, not ours: say unchecked and
         # let the proposal go out.
         log(f"could not judge: {e}")

@@ -117,6 +117,39 @@ const r = `${DATA}/pending/${ID}/clash.json`;
 writeFileSync(r, JSON.stringify({ verdict: "clash", replace: { path: "/carrein/../etc/x.ics", etag: '"e0"' } }));
 check("a path outside carrein/ is refused", [await tap(ID, "replace"), items.get(OLD)], [409, "OLD"]);
 
+// --- Remove (a cancellation) ---------------------------------------------------------
+const removal = (etag = '"e0"', path = OLD) => {
+  reset();
+  Bun.spawnSync(["rm", "-rf", `${DATA}/pending/${ID}`]);
+  const d = `${DATA}/pending/${ID}`; mkdirSync(d, { recursive: true });
+  writeFileSync(`${d}/proposal.json`, '{"calendar":"general"}');
+  writeFileSync(`${d}/remove.json`, JSON.stringify({ path, etag, summary: "Physio" }));
+};
+removal();
+check("remove: 200, event gone", [await tap(ID, "remove"), items.has(OLD), outcome(ID)], [200, false, "remove"]);
+check("and a copy is kept in the record", readFileSync(`${DATA}/archive/${ID}/replaced.ics`, "utf8"), "OLD");
+check("remove again: ok, still gone", [await tap(ID, "remove"), items.has(OLD)], [200, false]);
+check("keep after remove (in the window) puts it back", [await tap(ID, "drop"), items.get(OLD), outcome(ID)], [200, "OLD", "kept"]);
+
+removal();
+check("keep: 200, event stays, outcome kept", [await tap(ID, "drop"), items.get(OLD), outcome(ID)], [200, "OLD", "kept"]);
+check("remove after keep does nothing", [await tap(ID, "remove"), items.get(OLD)], [404, "OLD"]);
+
+removal(); etags.set(OLD, '"edited"');
+check("remove of an edited event: refused, kept, still pending", [await tap(ID, "remove"), items.get(OLD), pendingHas(ID)], [409, "OLD", true]);
+removal(); failDelete = 412;
+check("edited during the tap: refused, still pending", [await tap(ID, "remove"), items.get(OLD), pendingHas(ID)], [409, "OLD", true]);
+removal(); failDelete = 500;
+check("failed delete: 502, still pending", [await tap(ID, "remove"), items.get(OLD), pendingHas(ID)], [502, "OLD", true]);
+removal(); items.delete(OLD);
+check("already gone: resolved", [await tap(ID, "remove"), outcome(ID)], [200, "remove"]);
+removal('"e0"', "/carrein/../etc/x.ics");
+check("remove outside carrein/ is refused", [await tap(ID, "remove"), items.get(OLD)], [409, "OLD"]);
+removal();
+check("a cancellation can never be added", [await tap(ID, "add"), items.has(newHref(ID))], [409, false]);
+reset();
+check("an ordinary proposal can never remove", [await tap(ID, "remove"), items.get(OLD)], [409, "OLD"]);
+
 // --- Skipped note -------------------------------------------------------------------
 const group = () => {
   reset();

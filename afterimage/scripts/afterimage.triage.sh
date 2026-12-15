@@ -83,6 +83,14 @@ Rules:
 - location: include the venue/address if shown, else null. A link is never a venue: an online meeting with no physical place has location=null.
 - conference: the link to JOIN an online meeting or call (Google Meet, Zoom, Microsoft Teams, Webex and the like), copied exactly as shown, starting with https://. null when there is none. Never a ticket page, an event page, a sign-up form or any other kind of link.
 - reason: why nothing was scheduled, when is_event=false or needs_human=true. It is READ ON A LOCK SCREEN, so write it the way everything else in this system writes prose: complete sentences, each ending in a full stop; no em-dashes and no dashes standing in for a join, use a comma or a second sentence; no rhetorical questions, state the possibility instead ("The date may be on another screen." not "Date missing?"); no Markdown, no bullets and no headings, since the text is inserted into a rendered notification as-is. Say what you actually saw and what specifically was missing — "No date is shown anywhere on the listing, only that reservations open on 1 August." beats "Insufficient information." Length is not the constraint; being vague is.
+- confirmed: true when the event is settled, or simply announced (a poster, a ticket, a booking). false when it is only an offer, a question or a suggestion nobody has agreed to yet ("would you like to see Alex at 2.30pm?", "how about Friday?"). An unconfirmed event is still listed normally; the user is told it is not settled.
+  An offered replacement appointment is its OWN entry in events, never an alternative to another appointment: the user may attend both.
+- cancellations: plans this screenshot says are OFF, one entry per thing cancelled. Only when it plainly says so: cancelled, called off, cannot make it, or moved to another time (the old time is a cancellation, the new one an event). Never for an event that merely looks old, or one the user declined to be invited to. Give an empty array otherwise, which is nearly always. Never list a cancelled occasion in events.
+  title: what was cancelled, short and human, written as a calendar entry would be ("Physio with Sam"). The recent screenshots below often say what kind of appointment it is when this one does not.
+  keywords: other single words the user's calendar might use for that same thing: the person's full name, the kind of appointment in other words, the clinic or venue. Only words the image or the notes support, never a guess at what kind it is. They are used to search the calendar.
+  date_from and date_to: YYYY-MM-DD, the first and last day affected. The same day twice for one date. When somebody is away "3/5 to 8/5" and the appointments in between are cancelled, that is ONE entry covering the whole range, even if the number of appointments is stated. If the dates are listed separately, give one entry per date. Both null only when no date can be worked out.
+  start_time: HH:MM 24h in ${EVENT_TZ}, the ORIGINAL time of the cancelled thing, only if the image states it. null otherwise.
+  A screenshot that only cancels something has is_event=false, events=[] and cancellations filled in. Cancellations are never a reason for needs_human.
 - events_seen: how many DISTINCT events the image describes in total — different acts, sessions or dates, NOT the same event at two possible times. 1 for an ordinary screenshot. Return at most ${MAX_EVENTS_PER_CAPTURE} in events, the soonest after ${1} first, but set events_seen to the TRUE total so the user is told when there are more than were sent.
 - SAME THING vs DIFFERENT THING. Ask whether it is the same act, show, talk, screening or person appearing more than once. If it is, that is ONE entry in events, however many times or places it appears — the same band at 7pm and 8.15pm, the same show running Thursday and Friday, the same tour playing Kuala Lumpur on the 13th and Seoul on the 19th. All of those are one thing you would attend once, so the other ways to attend go in alternatives.
   The title is the act's name and nothing else. Do NOT write the city, the date or the time into it — "Kene — Seoul" and "Kene — Kuala Lumpur" are not two events, they are one act on tour, and titling them apart to justify a split is exactly the mistake to avoid. Two entries in events means two genuinely DIFFERENT acts or subjects, which would still be different if you stripped every date and place from their names.
@@ -228,6 +236,7 @@ notify_event() {
     # The meeting link, IN FULL. Add writes it into the calendar as a link you can tap,
     # and it came off a screenshot, so this is the one place to see it before it does.
     [[ -n "$ev_conf" ]] && facts+=("$ev_conf")
+    [[ "$(jq -r '.confirmed' <<<"$ev")" == "false" ]] && facts+=("Not confirmed")
     # What the calendar already holds at this time, from clash.json. Last among the
     # facts: the event comes first, the reason the buttons differ second.
     local cf
@@ -328,6 +337,52 @@ notify_event() {
     # Tagged with the record id so the sweep's nudge can replace this message and
     # the archive pass can withdraw it — one live notification per record, ever.
     notify_proposal "${disp_title}" "$body" "$actions" "$eid"
+}
+
+# handle_cancellations <record> <ext> <capture-id> <cancellations-json>
+# One record and one Remove / Keep notification per matching calendar event, then one
+# note for whatever matched nothing or cannot be removed from here. Sets the caller's
+# rm_eids (the records, for the memory) and rm_names (the calendar items, which the
+# clash check must not count as still standing).
+handle_cancellations() {
+    local rec="$1" ext="$2" id="$3" found n i m eid erec ev title base left
+    local -a facts=() items=()
+    found="$(cancelled_lookup "$4")"
+    n="$(jq -r '.remove | length' <<<"$found")"
+    left=$(( n - MAX_EVENTS_PER_CAPTURE ))
+    (( left > 0 )) && n=$MAX_EVENTS_PER_CAPTURE
+    base="$(capture_base_url)" || base=""
+    for (( i = 0; i < n; i++ )); do
+        m="$(jq -c --argjson i "$i" '.remove[$i]' <<<"$found")"
+        ev="$(jq -c '.event' <<<"$m")"
+        title="$(jq -r '.title' <<<"$ev")"
+        eid="$(cat /proc/sys/kernel/random/uuid)"; erec="${PENDING_DIR}/${eid}"
+        if [[ -z "$base" ]] || ! fork_record "$rec" "$erec" "$ext" "$id" ||
+           ! jq -c '.target' <<<"$m" > "${erec}/remove.json" ||
+           ! printf '%s\n' "$ev" > "${erec}/proposal.json"; then
+            rm -rf "$erec"
+            FAILED=$((FAILED + 1))
+            items+=("${title}, $(jq -r '.date' <<<"$ev")"$'\t'"The Remove button could not be built")
+            log "  !! cancellation lost its record: ${title}"
+            continue
+        fi
+        rm_eids+=("$eid")
+        rm_names+=("$(jq -r '.target.path | split("/") | last | rtrimstr(".ics")' <<<"$m")")
+        mapfile -t facts < <(event_facts "$ev")
+        notify_proposal "$(title_quote "$title" "$(title_mark Cancelled)")" \
+               "$(body_fact "${facts[@]}")" "$(remove_actions "$base" "$eid")" "$eid"
+        log "  cancelled: ${title} — $(jq -r '"\(.date) \(.start_time // "all day")"' <<<"$ev")"
+    done
+
+    while IFS= read -r m; do
+        [[ -n "$m" ]] && items+=("$(jq -r '.title' <<<"$m")"$'\t'"$(jq -r '.why' <<<"$m")")
+    done < <(jq -c '.unmatched[]' <<<"$found")
+    (( left > 0 )) && items+=("${left} more matching events"$'\t'"Too many to offer from one screenshot")
+    (( ${#items[@]} )) || return 0
+    log "  ${#items[@]} cancellation(s) left to the owner"
+    notify_fault "$(title_count Unmatched "${#items[@]}" Cancellation)" \
+           "$(body_join "$(body_list "${items[@]}")" \
+               "Nothing was removed for these. If one is still in your calendar, remove it there.")"
 }
 
 # --- drain incoming/ -------------------------------------------------------
@@ -475,6 +530,13 @@ for png in "${pngs[@]}"; do
     # adds the ids of the other records, so each of their taps is read back as well.
     memory_remember "$id" "$now_epoch" "$now_h" "$(jq -r '.memory // ""' <<<"$proposal")"
 
+    # CANCELLATIONS come first, and on records of their OWN: the capture's record then
+    # goes through every branch below exactly as it would have, so a reply that both
+    # cancels something and needs a human loses neither half.
+    rm_eids=(); rm_names=()
+    n_cancel="$(jq -r '.cancellations | length' <<<"$proposal")"
+    (( n_cancel )) && handle_cancellations "$rec" "$ext" "$id" "$(jq -c '.cancellations' <<<"$proposal")"
+
     is_event="$(jq -r '.is_event' <<<"$proposal")"
     needs_human="$(jq -r '.needs_human' <<<"$proposal")"
     reason="$(jq -r '.reason // ""' <<<"$proposal")"
@@ -486,6 +548,14 @@ for png in "${pngs[@]}"; do
     case "$(triage_route "$is_event" "$needs_human" "$ev_count")" in
         not_event)
             OK=$((OK + 1))
+            (( ${#rm_eids[@]} )) && memory_link "$id" "${rm_eids[@]}"
+            if (( n_cancel )); then
+                # It cancelled something, and that has been reported already. "Skipped"
+                # beside a Remove button would say the opposite of what happened.
+                archive_record "$id" "$rec" not_event "only cancellations"
+                log "  only cancellations"
+                continue
+            fi
             archive_record "$id" "$rec" not_event "${reason:-}"
             log "  not an event: ${reason:-(no reason given)}"
             notify_receipt "$(title_count Skipped 1 Screenshot)" \
@@ -505,6 +575,7 @@ for png in "${pngs[@]}"; do
             # one. The sweep tells it apart from a parked API failure by capture.json,
             # which is present here and absent there.
             log "  needs human: ${reason:-(no reason given)}"
+            (( ${#rm_eids[@]} )) && memory_link "$id" "$id" "${rm_eids[@]}"
             # Lead with the event's own name where there is one — "Kene" says more at
             # a glance than "Needs A Human", and the body already explains what is
             # wrong. The generic title is the fallback, not the default.
@@ -632,6 +703,7 @@ for png in "${pngs[@]}"; do
     # Nothing left to act on: the capture resolves here, with one note.
     if (( n_up == 0 )); then
         OK=$((OK + 1))
+        (( ${#rm_eids[@]} )) && memory_link "$id" "${rm_eids[@]}"
         archive_record "$id" "$rec" not_event "all ${n_past} event(s) have already passed"
         log "  all ${n_past} event(s) already passed"
         past_note
@@ -649,7 +721,7 @@ for png in "${pngs[@]}"; do
     while IFS=$'\t' read -r fo_eid fo_erec; do
         eids+=("$fo_eid"); erecs+=("$fo_erec")
     done < <(fan_out_records "$id" "$rec" "$ext" "$n_up")
-    (( ${#eids[@]} > 1 )) && memory_link "$id" "${eids[@]}"
+    (( ${#eids[@]} + ${#rm_eids[@]} > 1 )) && memory_link "$id" "${eids[@]}" "${rm_eids[@]}"
 
     emitted=0
     for (( k = 0; k < ${#eids[@]}; k++ )); do
@@ -687,7 +759,10 @@ for png in "${pngs[@]}"; do
         # Already in the calendar? Asked of the calendar, in code (clash_check.py). The
         # siblings from this same screenshot are excluded, or each would find the
         # others' still-pending records "waiting" and say so on every notification.
-        cv="$(clash_verdict "$ev" "${eids[@]}")"
+        #
+        # So are the events this screenshot CANCELS. Otherwise "Alex at 2.30 instead"
+        # reads as a duplicate of the cancelled physio at 2.30 and is skipped.
+        cv="$(clash_verdict "$ev" "${eids[@]}" "${rm_names[@]}")"
         cv_verdict="$(jq -r '.verdict' <<<"$cv")"
         # A DUPLICATE is filed, not proposed — but only without an alternative time:
         # the other day is not in the calendar, and skipping would take its button away.

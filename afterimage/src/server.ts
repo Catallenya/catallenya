@@ -418,6 +418,14 @@ async function handleAdd(id: string, alt: boolean): Promise<Response> {
 // Removing undoAdd must not quietly reintroduce it.
 async function handleDrop(id: string): Promise<Response> {
   if (!existsSync(spool("pending", id))) {
+    if (await recentRemove(id)) {
+      // Keep, inside the window after a Remove: put the event back.
+      const dir = spool("archive", id);
+      if (!(await restoreReplaced(dir))) return json({ error: "could not restore the removed event" }, 502);
+      await restamp(dir, "kept", "put back after remove");
+      await retractResolved(id);
+      return json({ ok: true, restored: true });
+    }
     const prior = await recentAdd(id);
     if (prior) {
       // After a Replace, undo is two steps and the restore goes FIRST: if it fails,
@@ -444,7 +452,9 @@ async function handleDrop(id: string): Promise<Response> {
     await retractResolved(id);
     return json({ error: "already resolved", id }, 409);
   }
-  await archive(id, "discard");
+  // Keep on a cancellation is this same route. It gets its own outcome because the
+  // memory reads `discard` as "the user did not want this event", the opposite.
+  await archive(id, existsSync(spool("pending", id, "remove.json")) ? "kept" : "discard");
   await rm(spool("incoming", `${id}.png`), { force: true });
   return json({ ok: true });
 }
@@ -548,6 +558,67 @@ async function handleReplace(id: string): Promise<Response> {
     ? "It was changed while being replaced, so both events are in your calendar."
     : "It could not be removed, so both events are in your calendar.");
   return json({ ok: true, replaced: false, kept_both: true });
+}
+
+// True when this record is a Remove tapped within CORRECT_WINDOW_S.
+async function recentRemove(id: string): Promise<boolean> {
+  try {
+    const d = JSON.parse(await readFile(spool("archive", id, "decision.json"), "utf8"));
+    return d.outcome === "remove" && Date.now() - Date.parse(d.decided_at) <= CORRECT_WINDOW_S * 1000;
+  } catch {
+    return false;
+  }
+}
+
+// POST /afterimage/:id/remove — the Remove button on a cancellation. remove.json is
+// written by the host triage and names exactly ONE event, with the ETag it had then.
+// Replace's rules without the add: refuse an event edited since, and keep a copy in
+// the record (replaced.ics) before deleting.
+async function handleRemove(id: string): Promise<Response> {
+  const dir = spool("pending", id);
+  if (!existsSync(dir)) {
+    const again = await recentRemove(id);
+    await retractResolved(id);
+    return again ? json({ ok: true, status: "already" }) : json({ error: "no pending record" }, 404);
+  }
+  let target: { path?: string; etag?: string; summary?: string };
+  try {
+    target = JSON.parse(await readFile(`${dir}/remove.json`, "utf8"));
+  } catch {
+    return json({ error: "remove not offered" }, 409);
+  }
+  if (!okPath(target.path) || !target.etag) return json({ error: "remove not offered" }, 409);
+  const summary = target.summary ?? "";
+  const changed = async () => {
+    await refused(summary, "It was changed after this was proposed, so it was not removed. Remove it in your calendar app if it is still cancelled.");
+    return json({ error: "changed since proposed" }, 409);
+  };
+
+  const old = await fetch(davUrl(target.path), { headers: davAuth });
+  if (old.status === 404) {
+    await archive(id, "remove", "already gone from the calendar");
+    return json({ ok: true, removed: false });
+  }
+  if (old.status !== 200) return json({ error: "caldav get failed", status: old.status }, 502);
+  if (old.headers.get("etag") !== target.etag) return changed();
+  const copy = await old.text();
+  // Keep may have landed while the GET was in flight; see stillMine in handleReplace.
+  if (!existsSync(dir)) return json({ error: "already resolved by another tap" }, 409);
+  await Bun.write(`${dir}/replaced.ics`, copy);
+  await Bun.write(`${dir}/replaced.json`, JSON.stringify({ path: target.path, summary }));
+
+  const del = await fetch(davUrl(target.path), { method: "DELETE", headers: { ...davAuth, "if-match": target.etag } });
+  if (del.status === 412) return changed();
+  if (del.status !== 200 && del.status !== 204 && del.status !== 404) {
+    return json({ error: "caldav delete failed", status: del.status }, 502);
+  }
+  if (!existsSync(dir)) {
+    // Keep landed during the DELETE. It asked for the event to stay, so put it back.
+    await restoreReplaced(spool("archive", id));
+    return json({ error: "already resolved by another tap" }, 409);
+  }
+  await archive(id, "remove", `caldav delete ${del.status}`);
+  return json({ ok: true, removed: true });
 }
 
 // Every member of a Skipped note's group, from whichever member's duplicate.json is
@@ -654,7 +725,7 @@ Bun.serve({
       });
     }
 
-    const m = url.pathname.match(/^\/afterimage(?:\/([^/]+)\/(add|drop|replace|addall|dropall))?\/?$/);
+    const m = url.pathname.match(/^\/afterimage(?:\/([^/]+)\/(add|drop|replace|remove|addall|dropall))?\/?$/);
     if (!m) return json({ error: "not found" }, 404);
 
     // Require a custom header on EVERY /afterimage route — the upload included.
@@ -687,6 +758,7 @@ Bun.serve({
     const res =
       action === "add" ? await handleAdd(id, url.searchParams.get("alt") === "1")
       : action === "replace" ? await handleReplace(id)
+      : action === "remove" ? await handleRemove(id)
       : action === "addall" ? await handleAddAll(id)
       : action === "dropall" ? await handleDropAll(id)
       : await handleDrop(id);

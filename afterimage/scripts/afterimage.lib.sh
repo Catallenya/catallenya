@@ -33,9 +33,9 @@ source "/zpool/catallenya/ntfy/ntfy.lib.sh"
 # `Refused` is published by the CONTAINER (server.ts, a Replace that found the event
 # edited since), hand-built like system-ntfy.sh; declared here so the vocabulary is
 # complete in one place. See ntfy/MESSAGES.md § 8b.
-NTFY_VERBS=(Stuck Unlinked Skipped Passed Stranded Flagged Abandoned Refused)
+NTFY_VERBS=(Stuck Unlinked Skipped Passed Stranded Flagged Abandoned Refused Unmatched)
 # shellcheck disable=SC2034  # consumed by systemd/contract.sh
-NTFY_NOUNS=(Screenshot Event File)
+NTFY_NOUNS=(Screenshot Event File Cancellation)
 
 AFTERIMAGE_DIR="/zpool/catallenya/afterimage"
 # THE SPOOL IS OVERRIDABLE, the scripts are not. Added 2026-08-24 for issue #18, and
@@ -351,6 +351,7 @@ capture_actions() {
 # whose .ics is missing would be a tap that answers 500.
 record_actions() {
     local base="$1" id="$2" rec="$3" ev alt
+    [[ -f "${rec}/remove.json" ]] && { remove_actions "$base" "$id"; return 0; }
     ev="$(cat "${rec}/proposal.json" 2>/dev/null)" || return 1
     [[ -n "$ev" ]] || return 1
     if clash_asks "$rec"; then
@@ -417,6 +418,53 @@ clash_actions() {
 dup_actions() {
     printf 'http, Add all anyway, %s/afterimage/%s/addall, method=POST, headers.X-Afterimage=1; ' "$1" "$2"
     printf 'http, OK, %s/afterimage/%s/dropall, method=POST, headers.X-Afterimage=1' "$1" "$2"
+}
+
+# --- cancellations ------------------------------------------------------------
+# A message can take events AWAY (2026-12-15: "Sam is away 17/12 to 22/12, I will have
+# to cancel those"). The model returns what was cancelled and when; clash_check.py finds
+# the events in the calendar; each one becomes its own record and notification with
+# Remove / Keep. Nothing is removed without a tap, and a cancellation that matched
+# nothing is said out loud rather than dropped.
+#
+# Such a record holds remove.json (what to delete) and proposal.json (the calendar's
+# own event, so the sweep can print and age it like any other) and NO event.ics, so
+# the Add route has nothing to write.
+
+# cancelled_lookup <cancellations-json> -> {"remove":[...],"unmatched":[...]}, ALWAYS.
+cancelled_lookup() {
+    local out
+    if out="$(timeout 60 python3 -I "${SCRIPT_DIR}/clash_check.py" --cancelled <<<"$1")" \
+       && jq -e '(.remove | arrays) and (.unmatched | arrays)' <<<"$out" >/dev/null 2>&1; then
+        printf '%s' "$out"
+    else
+        jq -c '{remove:[], unmatched:[.[] | {title:(.title // "Untitled"), why:"Your calendar could not be read"}]}' <<<"$1"
+    fi
+}
+
+# remove_actions <base> <id> — Keep IS Discard: the same /drop route, which files a
+# cancellation as `kept`.
+remove_actions() {
+    printf 'http, Remove, %s/afterimage/%s/remove, method=POST, headers.X-Afterimage=1; ' "$1" "$2"
+    printf 'http, Keep, %s/afterimage/%s/drop, method=POST, headers.X-Afterimage=1' "$1" "$2"
+}
+
+# event_facts <proposal-json> -> date, time, venue, link and "Not confirmed", one fact
+# per line. For an event with no alternative: the triage's own body has to write both.
+event_facts() {
+    local ev="$1" d ed st en v
+    d="$(jq -r '.date // ""' <<<"$ev")"; ed="$(jq -r '.end_date // ""' <<<"$ev")"
+    if [[ -n "$d" ]]; then
+        v="$(date -d "$d" '+%A, %-d %B %Y' 2>/dev/null || printf '%s' "$d")"
+        [[ -n "$ed" && "$ed" != "$d" ]] && \
+            v+=" – $(date -d "$ed" '+%A, %-d %B %Y' 2>/dev/null || printf '%s' "$ed")"
+        printf '%s\n' "$v"
+    fi
+    st="$(jq -r '.start_time // ""' <<<"$ev")"; en="$(jq -r '.end_time // ""' <<<"$ev")"
+    if [[ "$(jq -r '.all_day' <<<"$ev")" == "true" ]]; then printf 'All day\n'
+    elif [[ -n "$st" ]]; then printf '%s\n' "${st}${en:+ - ${en}}"; fi
+    jq -r '(.location // empty), (.conference // empty),
+           (if .confirmed == false then "Not confirmed" else empty end)' <<<"$ev"
 }
 
 # clash_facts <record-dir> -> one fact per line for the body, from clash.json. Written
@@ -660,6 +708,8 @@ _record_outcome() {
         add|add_alt|replace) echo added ;;
         duplicate)         echo already ;;
         discard|undone)    echo discarded ;;
+        remove)            echo removed ;;
+        kept)              echo kept ;;
         pending)           echo waiting ;;
         ignored)           echo expired ;;
         not_event)         echo nothing ;;
@@ -685,11 +735,13 @@ memory_render() {
             [[ -n "$o" ]] && n[$o]=$(( ${n[$o]:-0} + 1 ))
         done < <(jq -r '(.ids // [.id])[]' <<<"$e")
         outcomes=""
-        for o in added already discarded waiting expired nothing failed; do
+        for o in added already removed kept discarded waiting expired nothing failed; do
             [[ -n "${n[$o]:-}" ]] || continue
             case "$o" in
                 added)     tag="added by the user" ;;
                 already)   tag="already in the calendar, not added again" ;;
+                removed)   tag="cancelled event removed by the user" ;;
+                kept)      tag="cancelled event kept by the user" ;;
                 discarded) tag="discarded by the user" ;;
                 waiting)   tag="not tapped yet" ;;
                 expired)   tag="never tapped, expired" ;;
@@ -758,6 +810,8 @@ clean_proposal() {
                                          and length <= 500 then . else null end)
                     | .description |= clean
                     | .alternatives = [ .alternatives[]? | .location |= clean ] ]
+      | .cancellations = [ .cancellations[]? | .title |= clean
+                           | .keywords = [ .keywords[]? | clean ] ]
     ' <<<"$1"
 }
 
@@ -932,7 +986,7 @@ add_usage() {
 # Resolve a capture: stamp the verdict into decision.json and move the whole
 # record (screenshot + proposal + rendered .ics) into the archive. The record IS
 # the history — there is no ledger beside it.
-# Outcomes: add | add_alt | discard | ignored | needs_human | not_event | failed
+# Outcomes: add | add_alt | discard | remove | kept | ignored | needs_human | not_event | failed
 archive_record() {
     local id="$1" src="$2" outcome="$3" note="${4:-}"
     local dest="${ARCHIVE_DIR}/${id}"
@@ -1013,6 +1067,7 @@ read -r -d '' CAPTURE_SCHEMA <<'JSON' || true
           "location":    {"type": ["string", "null"]},
           "conference":  {"type": ["string", "null"]},
           "description": {"type": ["string", "null"]},
+          "confirmed":   {"type": "boolean"},
           "alternatives": {
             "type": "array",
             "items": {
@@ -1029,10 +1084,25 @@ read -r -d '' CAPTURE_SCHEMA <<'JSON' || true
           }
         },
         "required": ["calendar","title","date","end_date","start_time","end_time","all_day",
-                     "timezone","recurrence","location","conference","description","alternatives"]
+                     "timezone","recurrence","location","conference","description","confirmed","alternatives"]
+      }
+    },
+    "cancellations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title":      {"type": "string"},
+          "keywords":   {"type": "array", "items": {"type": "string"}},
+          "date_from":  {"type": ["string", "null"]},
+          "date_to":    {"type": ["string", "null"]},
+          "start_time": {"type": ["string", "null"]}
+        },
+        "required": ["title","keywords","date_from","date_to","start_time"]
       }
     }
   },
-  "required": ["is_event","needs_human","events_seen","reason","memory","events"]
+  "required": ["is_event","needs_human","events_seen","reason","memory","events","cancellations"]
 }
 JSON
