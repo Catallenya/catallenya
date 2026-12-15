@@ -557,6 +557,9 @@ class TriageRunTest(unittest.TestCase):
         plain = [m for m in sent if m[0].startswith("Physio with Bertrand") and "/add," in m[2]
                  and "Keep both" not in m[2]]
         self.assertEqual(len(plain), 1, titles)
+        # Numbered among the two that ask something, not the four on the page.
+        self.assertIn("[1/2]", clash[0][0])
+        self.assertEqual(plain[0][0], "Physio with Bertrand [2/2]")
         self.assertEqual(len(sent), 3, titles)
 
         # Nothing is lost: all four events still have a record in pending/, and the

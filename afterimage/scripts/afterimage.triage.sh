@@ -723,7 +723,7 @@ for png in "${pngs[@]}"; do
     done < <(fan_out_records "$id" "$rec" "$ext" "$n_up")
     (( ${#eids[@]} + ${#rm_eids[@]} > 1 )) && memory_link "$id" "${eids[@]}" "${rm_eids[@]}"
 
-    emitted=0
+    emitted=0; send=()
     for (( k = 0; k < ${#eids[@]}; k++ )); do
         eid="${eids[$k]}"; erec="${erecs[$k]}"
 
@@ -780,7 +780,15 @@ for png in "${pngs[@]}"; do
             jq -c . <<<"$cv" > "${erec}/clash.json"
         fi
 
-        notify_event "$eid" "$erec" "$ev" "$((k + 1))" "$n_up" "$ev_dropped"
+        send+=("$k")
+    done
+
+    # Sent only once every event is judged, so [1/2] counts what the owner will actually
+    # be asked about. Numbered as it went, one new session beside one already in the
+    # calendar read "[1/2]" with no [2/2] ever coming (2026-12-15).
+    for (( k = 0; k < ${#send[@]}; k++ )); do
+        eid="${eids[${send[$k]}]}"; erec="${erecs[${send[$k]}]}"
+        notify_event "$eid" "$erec" "$(cat "${erec}/proposal.json")" "$((k + 1))" "${#send[@]}" "$ev_dropped"
         OK=$((OK + 1)); emitted=$((emitted + 1))
     done
 
