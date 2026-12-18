@@ -932,7 +932,10 @@ services:
       # volume exists to delete. Label a service whose VOLUME is not bind-covered
       # and the next auto-update silently discards its state. CLEANUP=true above
       # already reclaims the old IMAGES, which is what this was reached for.
-      - WATCHTOWER_POLL_INTERVAL=3600
+      # 5 minutes since 2026-12-18 (was 3600), so the owner's own apps update soon
+      # after a push. Unverified: whether Docker Hub counts the extra checks against
+      # its anonymous pull limit. Rate-limit errors in the logs mean go back to 3600.
+      - WATCHTOWER_POLL_INTERVAL=300
     labels:
       - com.centurylinklabs.watchtower.enable=true
 
