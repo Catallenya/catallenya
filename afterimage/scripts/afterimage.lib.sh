@@ -92,8 +92,11 @@ STRANDED_NTFY_ID="afterimage-stranded"
 # Output ceiling for one triage call. Adaptive thinking counts against this, and a
 # festival page fanning out to MAX_EVENTS_PER_CAPTURE entries is the widest reply the
 # schema can produce. Truncation surfaces as stop_reason=max_tokens, which ai_extract
-# rejects rather than handing a half-parsed proposal downstream.
-MAX_TOKENS=4096
+# rejects rather than handing a half-parsed proposal downstream. Doubled with the
+# event cap on 2026-12-17: a truncated reply fails the WHOLE capture, so the ceiling
+# must grow with the widest reply. It is a ceiling, not a charge — billing is per
+# token actually generated.
+MAX_TOKENS=16000
 EVENT_TZ="Asia/Singapore" # fallback when the screenshot gives no timezone clue
 DURATION_MIN=60           # default length when only a start time is known
 # Everything here stays LOCAL: capture/ is deliberately absent from restic's path
@@ -104,7 +107,9 @@ DURATION_MIN=60           # default length when only a start time is known
 # this bounds the ping storm. Raised from 4 on 2026-07-27: a real Esplanade day
 # listing had six and two were dropped. Truncating is now logged and surfaced in the
 # notification body — silently discarding a user's events is worse than a few pings.
-MAX_EVENTS_PER_CAPTURE=8
+# Raised from 8 to 16 on 2026-12-17: a physio schedule held ten sessions and two
+# were never sent, with no button anywhere to recover them.
+MAX_EVENTS_PER_CAPTURE=16
 # MEMORY. One file the triage reads before every screenshot and adds a note to after
 # it, so a screenshot that leaves something out ("Sun 2pm, 45 Dunearn Rd") can be read
 # against the ones before it (three house viewings this fortnight). Each note is one
