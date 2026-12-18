@@ -18,8 +18,8 @@ Description=Restic Backup
 User=carrein
 Group=carrein
 
-# Load-bearing. 15 paths across the backup targets are unreadable by carrein —
-# 10 in changedetection, 3 in syncthing, 2 in memoka — and without this capability
+# Load-bearing. 13 paths across the backup targets are unreadable by carrein —
+# 10 in changedetection and 3 in syncthing — and without this capability
 # restic SILENTLY SKIPS them: the run still exits 0 and the snapshot is simply
 # incomplete. Do not remove.
 #

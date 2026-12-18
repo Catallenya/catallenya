@@ -153,7 +153,7 @@ CONTAINER_TOTAL=$((RUNNING + ${#NOT_RUNNING[@]}))
 # Every project timer sets Persistent=true, so starting one here fires its missed run
 # IMMEDIATELY — and almost every one of those runs needs a container: the sweeps read
 # spools their pipelines fill, changedetection.health `docker exec`s into the
-# container, restic.backup dumps memoka's postgres. Started before `compose up`, a
+# container, restic.backup dumps the upvotes and karakeep databases. Started before `compose up`, a
 # catch-up run raced the stack it depends on and failed for no reason but the order of
 # these two blocks.
 #

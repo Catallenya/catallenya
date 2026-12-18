@@ -30,7 +30,7 @@ DENY_PREFIX=(
     "immich/data/"             # the photo library
     "liquidroom/state/"        # models and audio
     "caddy/data/"              # TLS material
-    "memoka/postgres/" "memoka/redis/" "zipline/data/" "archivebox/data/"
+    "zipline/data/" "archivebox/data/"
 )
 
 # Secret-shaped names, matched on the BASENAME so a path anywhere is caught.

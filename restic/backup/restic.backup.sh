@@ -10,33 +10,6 @@ set -euo pipefail
 RESTIC_CAPTURE="$(mktemp)"
 trap 'rm -f "$RESTIC_CAPTURE"' EXIT
 
-# Dump Memoka's PostgreSQL database to a compressed SQL file before restic runs.
-# Raw postgres data dirs (memoka/postgres, memoka/redis) are excluded from restic
-# since copying live PG files is unsafe. This dump is the authoritative DB backup.
-MEMOKA_BACKUP_DIR=/zpool/catallenya/memoka/backup
-mkdir -p ${MEMOKA_BACKUP_DIR}
-# Guarded the same way the upvotes dump below is. Unguarded, a stopped or
-# unhealthy memoka_postgresql made `docker exec` exit non-zero, `set -e` killed
-# the script, and NOTHING was backed up that night — Immich, Syncthing and
-# Radicale included. One minor container should cost its own dump, not 1.5 TiB.
-if ! docker ps --format '{{.Names}}' | grep -qx memoka_postgresql; then
-    echo "Memoka postgres container not running; skipping database dump." >&2
-else
-    echo "Dumping Memoka database..." >&2
-    # Write to .tmp and move on success: the old `> …dump.sql.gz` truncated the
-    # previous good dump before pg_dump was known to work, so a failure midway
-    # left a corrupt archive where a stale-but-valid one had been.
-    if docker exec memoka_postgresql pg_dump -U memoka_user memoka \
-        | gzip > ${MEMOKA_BACKUP_DIR}/memoka.dump.sql.gz.tmp; then
-        mv ${MEMOKA_BACKUP_DIR}/memoka.dump.sql.gz.tmp \
-           ${MEMOKA_BACKUP_DIR}/memoka.dump.sql.gz
-        echo "Memoka database dump complete." >&2
-    else
-        rm -f ${MEMOKA_BACKUP_DIR}/memoka.dump.sql.gz.tmp
-        echo "Memoka dump FAILED; keeping the previous dump and continuing." >&2
-    fi
-fi
-
 # Dump the upvotes SQLite DB via the online-backup API. VACUUM INTO is run
 # inside the upvotes container itself (same Bun-bundled SQLite engine that
 # owns the DB), so we don't need sqlite3 on the host. Safe under concurrent
@@ -62,7 +35,7 @@ fi
 # Karakeep, the same way: VACUUM INTO runs inside the karakeep container through its
 # own bundled better-sqlite3 (it resolves from /app/apps/workers), so the host needs
 # no sqlite3. Only this dump and karakeep/data/assets are restic targets, never the
-# live db.db. Written to .tmp and moved on success like the Memoka dump, so a failed
+# live db.db. Written to .tmp and moved on success like the upvotes dump, so a failed
 # run keeps the previous good copy and costs only this dump, not the whole backup.
 KARAKEEP_DUMP_DIR=/zpool/catallenya/karakeep/dump
 mkdir -p ${KARAKEEP_DUMP_DIR}

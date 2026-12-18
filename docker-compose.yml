@@ -1,113 +1,4 @@
 services:
-  memoka:
-    container_name: memoka
-    image: ghcr.io/carrein/memoka:latest
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    deploy:
-      resources:
-        limits:
-          memory: 3072M
-    environment:
-      # Passwords
-      SERVERPOD_PASSWORD_database: ${MEMOKA_DB_PASSWORD}
-      SERVERPOD_PASSWORD_redis: ${MEMOKA_REDIS_PASSWORD}
-      # Public URL configuration (override production.yaml defaults)
-      SERVERPOD_apiServer_publicHost: "${TAILNET_DOMAIN}.${TAILNET_DNS_NAME}"
-      SERVERPOD_apiServer_publicPort: "${MEMOKA_REVERSE_PROXY_PORT}"
-      SERVERPOD_webServer_publicHost: "${TAILNET_DOMAIN}.${TAILNET_DNS_NAME}"
-      SERVERPOD_webServer_publicPort: "${MEMOKA_REVERSE_PROXY_PORT}"
-    depends_on:
-      memoka_postgresql:
-        condition: service_healthy
-      memoka_redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8082/"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-    volumes:
-        - ${MEMOKA_MEDIA_VOLUME}:/app/data/media
-    labels:
-      - flame.type=application
-      - flame.name=Memoka
-      - flame.icon=custom
-      - com.centurylinklabs.watchtower.enable=true
-
-  memoka_postgresql:
-    container_name: memoka_postgresql
-    hostname: postgresql
-    # pinned 17.10, 2026-08-10 — floating tag + no watchtower label meant
-    # nothing updated it and nothing pinned it, so a `compose pull` could
-    # jump a major. Databases stay OFF watchtower deliberately (no semver
-    # awareness, and unattended restarts of the data layer). Bump by hand:
-    #   docker buildx imagetools inspect pgvector/pgvector:pg17 --format '{{.Manifest.Digest}}'
-    image: pgvector/pgvector@sha256:feb68f4f15446397d8cac7f4fe48fe4586de83160d1fc48b46283312d1a33966
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    cap_add:
-      - CHOWN
-      - SETUID
-      - SETGID
-      - FOWNER
-      - DAC_OVERRIDE
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-    environment:
-      POSTGRES_USER: memoka_user
-      POSTGRES_PASSWORD: ${MEMOKA_DB_PASSWORD}
-      POSTGRES_DB: memoka
-    volumes:
-      - ${MEMOKA_POSTGRES_VOLUME}:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U memoka_user -d memoka"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  memoka_redis:
-    container_name: memoka_redis
-    # pinned 7.4.9, 2026-08-10 — floating tag + no watchtower label meant
-    # nothing updated it and nothing pinned it, so a `compose pull` could
-    # jump a major. Databases stay OFF watchtower deliberately (no semver
-    # awareness, and unattended restarts of the data layer). Bump by hand:
-    #   docker buildx imagetools inspect redis:7-alpine --format '{{.Manifest.Digest}}'
-    image: redis@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    cap_add:
-      - SETUID
-      - SETGID
-    deploy:
-      resources:
-        limits:
-          memory: 64M
-    networks:
-      default:
-        aliases:
-          - redis
-    command: redis-server --requirepass ${MEMOKA_REDIS_PASSWORD}
-    volumes:
-      - ${MEMOKA_REDIS_VOLUME}:/data
-    healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a $${MEMOKA_REDIS_PASSWORD} ping || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
   tailscale:
     # This needs to be set to 'catallenya' as the certificates generated are associated with this name.
     hostname: catallenya
@@ -191,7 +82,6 @@ services:
       RADICALE_REVERSE_PROXY_PORT: ${RADICALE_REVERSE_PROXY_PORT}
       NTFY_REVERSE_PROXY_PORT: ${NTFY_REVERSE_PROXY_PORT}
       ARCHIVEBOX_REVERSE_PROXY_PORT: ${ARCHIVEBOX_REVERSE_PROXY_PORT}
-      MEMOKA_REVERSE_PROXY_PORT: ${MEMOKA_REVERSE_PROXY_PORT}
       CHANGEDETECTION_REVERSE_PROXY_PORT: ${CHANGEDETECTION_REVERSE_PROXY_PORT}
       IPP_REVERSE_PROXY_PORT: ${IPP_REVERSE_PROXY_PORT}
       HITOME_REVERSE_PROXY_PORT: ${HITOME_REVERSE_PROXY_PORT}
@@ -213,7 +103,6 @@ services:
       - 127.0.0.1:${RADICALE_REVERSE_PROXY_PORT}:${RADICALE_REVERSE_PROXY_PORT}
       - 127.0.0.1:${NTFY_REVERSE_PROXY_PORT}:${NTFY_REVERSE_PROXY_PORT}
       - 127.0.0.1:${ARCHIVEBOX_REVERSE_PROXY_PORT}:${ARCHIVEBOX_REVERSE_PROXY_PORT}
-      - 127.0.0.1:${MEMOKA_REVERSE_PROXY_PORT}:${MEMOKA_REVERSE_PROXY_PORT}  # API server port
       - 127.0.0.1:${CHANGEDETECTION_REVERSE_PROXY_PORT}:${CHANGEDETECTION_REVERSE_PROXY_PORT}
       - 127.0.0.1:${IPP_REVERSE_PROXY_PORT}:${IPP_REVERSE_PROXY_PORT}
       - 127.0.0.1:${HITOME_REVERSE_PROXY_PORT}:${HITOME_REVERSE_PROXY_PORT}
@@ -1132,8 +1021,8 @@ services:
       - ALL
     # Image runs as root with no USER directive. cap_drop ALL strips
     # DAC_OVERRIDE, so root can't write to the carrein-owned /datastore
-    # bind mount. Restore the filesystem caps it needs (same pattern as
-    # memoka_postgresql) rather than chown'ing the host dir to root.
+    # bind mount. Restore the filesystem caps it needs rather than
+    # chown'ing the host dir to root.
     cap_add:
       - CHOWN
       - FOWNER
